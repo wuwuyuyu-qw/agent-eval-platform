@@ -1,17 +1,229 @@
 package com.wuyu.agenteval.task.service.impl;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
+import com.wuyu.agenteval.common.enums.ErrorCode;
+import com.wuyu.agenteval.common.exception.BusinessException;
+import com.wuyu.agenteval.common.result.PageVO;
+import com.wuyu.agenteval.common.security.AuthUser;
+import com.wuyu.agenteval.common.security.UserContext;
+import com.wuyu.agenteval.task.dto.CreateTaskDTO;
+import com.wuyu.agenteval.task.entity.AgentTaskEntity;
+import com.wuyu.agenteval.task.enums.TaskStatus;
+import com.wuyu.agenteval.task.mapper.AgentTaskMapper;
 import com.wuyu.agenteval.task.service.AgentTaskService;
+import com.wuyu.agenteval.task.service.TaskStatusMachine;
 import com.wuyu.agenteval.task.vo.AgentTaskVO;
+import lombok.RequiredArgsConstructor;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.StringUtils;
 
-import java.util.Collections;
 import java.util.List;
 
 @Service
+@RequiredArgsConstructor
 public class AgentTaskServiceImpl implements AgentTaskService {
 
+    private static final String DEFAULT_BRANCH_NAME = "main";
+    private static final String DEFAULT_TASK_TYPE = "JAVA_MAVEN_TEST";
+    private static final int DEFAULT_PAGE_NO = 1;
+    private static final int DEFAULT_PAGE_SIZE = 10;
+    private static final int MAX_PAGE_SIZE = 100;
+
+    private final AgentTaskMapper agentTaskMapper;
+    private final TaskStatusMachine taskStatusMachine;
+
     @Override
-    public List<AgentTaskVO> listTasks() {
-        return Collections.emptyList();
+    @Transactional(rollbackFor = Exception.class)
+    public AgentTaskVO createTask(CreateTaskDTO createTaskDTO) {
+        Long userId = currentUserId();
+        String requestId = createTaskDTO.getRequestId().trim();
+        String repoUrl = createTaskDTO.getRepoUrl().trim();
+        String branchName = normalizeBranchName(createTaskDTO.getBranchName());
+        String taskType = normalizeTaskType(createTaskDTO.getTaskType());
+
+        AgentTaskEntity existed = findByUserIdAndRequestId(userId, requestId);
+        if (existed != null) {
+            return toVO(existed);
+        }
+
+        AgentTaskEntity entity = new AgentTaskEntity();
+        entity.setUserId(userId);
+        entity.setRequestId(requestId);
+        entity.setRepoUrl(repoUrl);
+        entity.setBranchName(branchName);
+        entity.setTaskType(taskType);
+        entity.setStatus(TaskStatus.WAITING_DISPATCH.name());
+        entity.setVersion(0);
+
+        try {
+            agentTaskMapper.insert(entity);
+        } catch (DuplicateKeyException ex) {
+            AgentTaskEntity duplicated = findByUserIdAndRequestId(userId, requestId);
+            if (duplicated != null) {
+                return toVO(duplicated);
+            }
+            throw new BusinessException(ErrorCode.DUPLICATE_REQUEST_HANDLED, "duplicate request is handled but task cannot be loaded");
+        }
+
+        AgentTaskEntity created = agentTaskMapper.selectById(entity.getId());
+        if (created == null) {
+            throw new BusinessException(ErrorCode.INTERNAL_ERROR, "created task cannot be loaded");
+        }
+        return toVO(created);
+    }
+
+    @Override
+    public AgentTaskVO getTaskDetail(Long taskId) {
+        Long userId = currentUserId();
+        AgentTaskEntity taskEntity = findByIdAndUserId(taskId, userId);
+        if (taskEntity == null) {
+            throw new BusinessException(ErrorCode.TASK_NOT_FOUND);
+        }
+        return toVO(taskEntity);
+    }
+
+    @Override
+    public PageVO<AgentTaskVO> listMyTasks(Integer pageNo, Integer pageSize, String status) {
+        Long userId = currentUserId();
+        int safePageNo = normalizePageNo(pageNo);
+        int safePageSize = normalizePageSize(pageSize);
+        TaskStatus queryStatus = parseStatus(status);
+
+        long total = agentTaskMapper.selectCount(buildBaseQuery(userId, queryStatus));
+        if (total == 0L) {
+            return PageVO.empty(safePageNo, safePageSize);
+        }
+
+        long offset = (long) (safePageNo - 1) * safePageSize;
+        LambdaQueryWrapper<AgentTaskEntity> listQuery = buildBaseQuery(userId, queryStatus)
+                .orderByDesc(AgentTaskEntity::getCreatedAt)
+                .last("LIMIT " + offset + "," + safePageSize);
+        List<AgentTaskVO> records = agentTaskMapper.selectList(listQuery)
+                .stream()
+                .map(this::toVO)
+                .toList();
+        return PageVO.of(safePageNo, safePageSize, total, records);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public AgentTaskVO cancelTask(Long taskId) {
+        Long userId = currentUserId();
+        AgentTaskEntity taskEntity = findByIdAndUserId(taskId, userId);
+        if (taskEntity == null) {
+            throw new BusinessException(ErrorCode.TASK_NOT_FOUND);
+        }
+
+        TaskStatus currentStatus = TaskStatus.fromValue(taskEntity.getStatus());
+        taskStatusMachine.checkTransit(currentStatus, TaskStatus.CANCELLED);
+
+        int updated = agentTaskMapper.update(null, new UpdateWrapper<AgentTaskEntity>()
+                .eq("id", taskId)
+                .eq("user_id", userId)
+                .in("status", TaskStatus.WAITING_DISPATCH.name(), TaskStatus.QUEUED.name())
+                .set("status", TaskStatus.CANCELLED.name()));
+
+        if (updated == 0) {
+            AgentTaskEntity latest = findByIdAndUserId(taskId, userId);
+            if (latest == null) {
+                throw new BusinessException(ErrorCode.TASK_NOT_FOUND);
+            }
+            throw new BusinessException(
+                    ErrorCode.TASK_STATUS_ILLEGAL,
+                    "task status does not allow cancellation: " + latest.getStatus()
+            );
+        }
+
+        AgentTaskEntity cancelled = findByIdAndUserId(taskId, userId);
+        if (cancelled == null) {
+            throw new BusinessException(ErrorCode.TASK_NOT_FOUND);
+        }
+        return toVO(cancelled);
+    }
+
+    private AgentTaskEntity findByUserIdAndRequestId(Long userId, String requestId) {
+        return agentTaskMapper.selectOne(new LambdaQueryWrapper<AgentTaskEntity>()
+                .eq(AgentTaskEntity::getUserId, userId)
+                .eq(AgentTaskEntity::getRequestId, requestId)
+                .last("LIMIT 1"));
+    }
+
+    private AgentTaskEntity findByIdAndUserId(Long taskId, Long userId) {
+        return agentTaskMapper.selectOne(new LambdaQueryWrapper<AgentTaskEntity>()
+                .eq(AgentTaskEntity::getId, taskId)
+                .eq(AgentTaskEntity::getUserId, userId)
+                .last("LIMIT 1"));
+    }
+
+    private LambdaQueryWrapper<AgentTaskEntity> buildBaseQuery(Long userId, TaskStatus status) {
+        LambdaQueryWrapper<AgentTaskEntity> queryWrapper = new LambdaQueryWrapper<AgentTaskEntity>()
+                .eq(AgentTaskEntity::getUserId, userId);
+        if (status != null) {
+            queryWrapper.eq(AgentTaskEntity::getStatus, status.name());
+        }
+        return queryWrapper;
+    }
+
+    private TaskStatus parseStatus(String status) {
+        if (!StringUtils.hasText(status)) {
+            return null;
+        }
+        return TaskStatus.fromValue(status);
+    }
+
+    private int normalizePageNo(Integer pageNo) {
+        if (pageNo == null || pageNo < 1) {
+            return DEFAULT_PAGE_NO;
+        }
+        return pageNo;
+    }
+
+    private int normalizePageSize(Integer pageSize) {
+        if (pageSize == null || pageSize < 1) {
+            return DEFAULT_PAGE_SIZE;
+        }
+        return Math.min(pageSize, MAX_PAGE_SIZE);
+    }
+
+    private String normalizeBranchName(String branchName) {
+        if (!StringUtils.hasText(branchName)) {
+            return DEFAULT_BRANCH_NAME;
+        }
+        return branchName.trim();
+    }
+
+    private String normalizeTaskType(String taskType) {
+        if (!StringUtils.hasText(taskType)) {
+            return DEFAULT_TASK_TYPE;
+        }
+        return taskType.trim();
+    }
+
+    private Long currentUserId() {
+        AuthUser authUser = UserContext.get();
+        if (authUser == null || authUser.getUserId() == null) {
+            throw new BusinessException(ErrorCode.UNAUTHORIZED, "user not authenticated");
+        }
+        return authUser.getUserId();
+    }
+
+    private AgentTaskVO toVO(AgentTaskEntity entity) {
+        AgentTaskVO vo = new AgentTaskVO();
+        vo.setId(entity.getId());
+        vo.setUserId(entity.getUserId());
+        vo.setRequestId(entity.getRequestId());
+        vo.setRepoUrl(entity.getRepoUrl());
+        vo.setBranchName(entity.getBranchName());
+        vo.setTaskType(entity.getTaskType());
+        vo.setStatus(entity.getStatus());
+        vo.setErrorMessage(entity.getErrorMessage());
+        vo.setCreatedAt(entity.getCreatedAt());
+        vo.setUpdatedAt(entity.getUpdatedAt());
+        vo.setStartedAt(entity.getStartedAt());
+        vo.setFinishedAt(entity.getFinishedAt());
+        return vo;
     }
 }

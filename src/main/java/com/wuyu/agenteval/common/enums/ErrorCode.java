@@ -15,7 +15,12 @@ public enum ErrorCode {
 
     USER_ALREADY_EXISTS(40901, "username already exists"),
     LOGIN_FAILED(40101, "username or password is incorrect"),
-    TOKEN_INVALID(40102, "token is invalid or expired");
+    TOKEN_INVALID(40102, "token is invalid or expired"),
+
+    TASK_NOT_FOUND(40401, "task not found"),
+    TASK_STATUS_ILLEGAL(40902, "task status transition is illegal"),
+    TASK_ACCESS_DENIED(40301, "task access denied"),
+    DUPLICATE_REQUEST_HANDLED(40903, "duplicate request has been handled by returning existing task");
 
     private final int code;
     private final String message;
