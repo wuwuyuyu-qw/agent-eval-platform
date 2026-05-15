@@ -1,0 +1,21 @@
+# build output
+target/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# logs
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# local env
+.env
+application-local.yml
+
+# Maven
+.mvn/wrapper/maven-wrapper.jar

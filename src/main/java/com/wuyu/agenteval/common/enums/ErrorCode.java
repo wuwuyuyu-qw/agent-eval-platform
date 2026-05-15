@@ -1,0 +1,27 @@
+package com.wuyu.agenteval.common.enums;
+
+import lombok.Getter;
+
+@Getter
+public enum ErrorCode {
+    SUCCESS(0, "success"),
+    BAD_REQUEST(400, "request parameter invalid"),
+    UNAUTHORIZED(401, "unauthorized"),
+    FORBIDDEN(403, "forbidden"),
+    NOT_FOUND(404, "resource not found"),
+    CONFLICT(409, "resource conflict"),
+    VALIDATION_ERROR(422, "validation error"),
+    INTERNAL_ERROR(500, "internal server error"),
+
+    USER_ALREADY_EXISTS(40901, "username already exists"),
+    LOGIN_FAILED(40101, "username or password is incorrect"),
+    TOKEN_INVALID(40102, "token is invalid or expired");
+
+    private final int code;
+    private final String message;
+
+    ErrorCode(int code, String message) {
+        this.code = code;
+        this.message = message;
+    }
+}
