@@ -1,0 +1,14 @@
+package com.wuyu.agenteval.log.enums;
+
+public enum TaskLogEventType {
+    TASK_CREATED,
+    TASK_QUEUED,
+    TASK_CANCELLED,
+    OUTBOX_DISPATCHED,
+    WORKER_CLAIMED,
+    WORKER_CLAIM_SKIPPED,
+    WORKER_HEARTBEAT,
+    LEASE_EXPIRED_REQUEUED,
+    LEASE_EXPIRED_TIMEOUT,
+    TASK_TIMEOUT
+}

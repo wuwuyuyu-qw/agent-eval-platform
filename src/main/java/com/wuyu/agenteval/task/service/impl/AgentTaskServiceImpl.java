@@ -7,6 +7,9 @@ import com.wuyu.agenteval.common.exception.BusinessException;
 import com.wuyu.agenteval.common.result.PageVO;
 import com.wuyu.agenteval.common.security.AuthUser;
 import com.wuyu.agenteval.common.security.UserContext;
+import com.wuyu.agenteval.log.enums.TaskLogEventType;
+import com.wuyu.agenteval.log.enums.TaskLogLevel;
+import com.wuyu.agenteval.log.service.TaskLogService;
 import com.wuyu.agenteval.outbox.service.OutboxMessageService;
 import com.wuyu.agenteval.task.dto.CreateTaskDTO;
 import com.wuyu.agenteval.task.entity.AgentTaskEntity;
@@ -20,9 +23,11 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
+import lombok.extern.slf4j.Slf4j;
 
 import java.util.List;
 
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class AgentTaskServiceImpl implements AgentTaskService {
@@ -35,6 +40,7 @@ public class AgentTaskServiceImpl implements AgentTaskService {
 
     private final AgentTaskMapper agentTaskMapper;
     private final OutboxMessageService outboxMessageService;
+    private final TaskLogService taskLogService;
     private final TaskStatusMachine taskStatusMachine;
 
     @Override
@@ -76,6 +82,13 @@ public class AgentTaskServiceImpl implements AgentTaskService {
         if (created == null) {
             throw new BusinessException(ErrorCode.INTERNAL_ERROR, "created task cannot be loaded");
         }
+        appendTaskLogSafely(
+                created.getId(),
+                TaskLogLevel.INFO.name(),
+                TaskLogEventType.TASK_CREATED.name(),
+                "Task created and waiting for dispatch",
+                null
+        );
         return toVO(created);
     }
 
@@ -145,6 +158,13 @@ public class AgentTaskServiceImpl implements AgentTaskService {
         if (cancelled == null) {
             throw new BusinessException(ErrorCode.TASK_NOT_FOUND);
         }
+        appendTaskLogSafely(
+                cancelled.getId(),
+                TaskLogLevel.WARN.name(),
+                TaskLogEventType.TASK_CANCELLED.name(),
+                "Task cancelled by user",
+                null
+        );
         return toVO(cancelled);
     }
 
@@ -172,7 +192,24 @@ public class AgentTaskServiceImpl implements AgentTaskService {
                 .eq("id", taskId)
                 .eq("status", TaskStatus.WAITING_DISPATCH.name())
                 .set("status", TaskStatus.QUEUED.name()));
+        if (updated == 1) {
+            appendTaskLogSafely(
+                    taskId,
+                    TaskLogLevel.INFO.name(),
+                    TaskLogEventType.TASK_QUEUED.name(),
+                    "Task dispatched to queue",
+                    null
+            );
+        }
         return updated == 1;
+    }
+
+    private void appendTaskLogSafely(Long taskId, String level, String eventType, String message, String workerId) {
+        try {
+            taskLogService.appendLog(taskId, level, eventType, message, workerId);
+        } catch (Exception ex) {
+            log.warn("Append task log failed but main flow continues, taskId={}, eventType={}", taskId, eventType, ex);
+        }
     }
 
     private AgentTaskEntity findByUserIdAndRequestId(Long userId, String requestId) {

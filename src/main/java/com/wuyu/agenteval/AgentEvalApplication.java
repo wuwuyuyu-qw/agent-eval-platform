@@ -10,7 +10,8 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 @MapperScan({
         "com.wuyu.agenteval.user.mapper",
         "com.wuyu.agenteval.task.mapper",
-        "com.wuyu.agenteval.outbox.mapper"
+        "com.wuyu.agenteval.outbox.mapper",
+        "com.wuyu.agenteval.log.mapper"
 })
 public class AgentEvalApplication {
 
