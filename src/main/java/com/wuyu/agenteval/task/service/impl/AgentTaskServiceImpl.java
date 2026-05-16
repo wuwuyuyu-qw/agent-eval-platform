@@ -7,6 +7,7 @@ import com.wuyu.agenteval.common.exception.BusinessException;
 import com.wuyu.agenteval.common.result.PageVO;
 import com.wuyu.agenteval.common.security.AuthUser;
 import com.wuyu.agenteval.common.security.UserContext;
+import com.wuyu.agenteval.outbox.service.OutboxMessageService;
 import com.wuyu.agenteval.task.dto.CreateTaskDTO;
 import com.wuyu.agenteval.task.entity.AgentTaskEntity;
 import com.wuyu.agenteval.task.enums.TaskStatus;
@@ -33,6 +34,7 @@ public class AgentTaskServiceImpl implements AgentTaskService {
     private static final int MAX_PAGE_SIZE = 100;
 
     private final AgentTaskMapper agentTaskMapper;
+    private final OutboxMessageService outboxMessageService;
     private final TaskStatusMachine taskStatusMachine;
 
     @Override
@@ -67,6 +69,8 @@ public class AgentTaskServiceImpl implements AgentTaskService {
             }
             throw new BusinessException(ErrorCode.DUPLICATE_REQUEST_HANDLED, "duplicate request is handled but task cannot be loaded");
         }
+
+        outboxMessageService.createTaskCreatedMessage(entity);
 
         AgentTaskEntity created = agentTaskMapper.selectById(entity.getId());
         if (created == null) {

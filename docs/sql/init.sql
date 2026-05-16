@@ -34,3 +34,25 @@ CREATE TABLE IF NOT EXISTS `agent_task` (
     KEY `idx_status_created_at` (`status`, `created_at`),
     KEY `idx_user_status` (`user_id`, `status`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS `outbox_message` (
+    `id` BIGINT NOT NULL AUTO_INCREMENT,
+    `message_id` VARCHAR(64) NOT NULL,
+    `aggregate_type` VARCHAR(64) NOT NULL,
+    `aggregate_id` BIGINT NOT NULL,
+    `event_type` VARCHAR(64) NOT NULL,
+    `payload` TEXT NOT NULL,
+    `status` VARCHAR(32) NOT NULL,
+    `retry_count` INT NOT NULL DEFAULT 0,
+    `max_retry` INT NOT NULL DEFAULT 5,
+    `next_retry_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `sent_at` DATETIME DEFAULT NULL,
+    `error_message` VARCHAR(1000) DEFAULT NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    `deleted` TINYINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_outbox_message_id` (`message_id`),
+    KEY `idx_status_next_retry` (`status`, `next_retry_at`),
+    KEY `idx_aggregate` (`aggregate_type`, `aggregate_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

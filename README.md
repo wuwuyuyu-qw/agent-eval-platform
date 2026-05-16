@@ -27,123 +27,101 @@
 - Lombok
 - Spring Validation
 
-## 当前阶段（Phase 3）
+## 当前阶段（Phase 4）
 
 已完成能力：
 
 - Phase 1 基础骨架（包结构、统一返回、全局异常、基础模块）
-- Phase 2 认证主链路：
-  - 用户注册接口：`POST /api/auth/register`
-  - 用户登录接口：`POST /api/auth/login`
-  - JWT 签发与解析能力（基于 `jwt.secret` 与 `jwt.expire-seconds`）
-  - `/api/**` 统一 JWT 鉴权拦截（放行登录/注册）
-  - 当前用户信息接口：`GET /api/users/me`
-  - 密码使用 `BCrypt` 加密存储，登录使用 `matches` 校验
+- Phase 2 认证主链路：注册 / 登录 / JWT / BCrypt / UserContext
 - Phase 3 任务基础能力：
   - 任务创建：`POST /api/tasks`
   - `requestId` 幂等控制
   - `user_id + request_id` 唯一索引兜底并发幂等
   - 任务详情：`GET /api/tasks/{id}`
   - 任务分页：`GET /api/tasks`
-  - 基础任务状态机
-  - 取消任务规则（仅 `WAITING_DISPATCH` / `QUEUED` 可取消）
   - 任务取消：`POST /api/tasks/{id}/cancel`
-  - 当前阶段暂不接入 MQ / Worker / Docker / SSE / Python Agent
+  - 基础状态机与取消规则（仅 `WAITING_DISPATCH` / `QUEUED` 可取消）
+- Phase 4 Outbox 本地消息表：
+  - 解决“任务写库成功但后续消息发送失败导致无人执行”的一致性问题
+  - 在创建任务同一事务中写入 `agent_task` 和 `outbox_message`
+  - 新增基础 Dispatcher（扫描 `PENDING`，本阶段仅日志模拟，不接 RabbitMQ）
 
-## Phase 3 接口说明
+## Phase 4 设计说明
 
-1. 创建任务
-   - URL: `POST /api/tasks`
-   - Body:
-     ```json
-     {
-       "requestId": "req-001",
-       "repoUrl": "https://github.com/example/demo",
-       "branchName": "main",
-       "taskType": "JAVA_MAVEN_TEST"
-     }
-     ```
-   - 规则:
-     - 必须登录
-     - `requestId` 必填，长度 <= 64
-     - `repoUrl` 必填，长度 <= 512
-     - `branchName` 为空默认 `main`
-     - `taskType` 为空默认 `JAVA_MAVEN_TEST`
-     - `userId` 从 `UserContext` 获取，不接受前端传入
-   - 返回: `Result<AgentTaskVO>`
+### 1) 要解决的问题
 
-2. 任务详情
-   - URL: `GET /api/tasks/{id}`
-   - 规则:
-     - 必须登录
-     - 仅允许查询当前用户自己的任务
-   - 返回: `Result<AgentTaskVO>`
+仅依赖“先写 `agent_task`，再异步发 MQ”会存在一致性风险：
 
-3. 任务分页查询
-   - URL: `GET /api/tasks?pageNo=1&pageSize=10&status=WAITING_DISPATCH`
-   - 参数:
-     - `pageNo` 默认 1
-     - `pageSize` 默认 10，最大 100
-     - `status` 可选
-   - 规则:
-     - 必须登录
-     - 仅查询当前用户任务
-     - 按 `createdAt` 倒序
-   - 返回: `Result<PageVO<AgentTaskVO>>`
+- `agent_task` 创建成功
+- 但 MQ 发送失败
+- 结果任务长期停留在等待状态，后续无人执行
 
-4. 取消任务
-   - URL: `POST /api/tasks/{id}/cancel`
-   - 规则:
-     - 必须登录
-     - 仅允许取消当前用户自己的任务
-     - 仅 `WAITING_DISPATCH` / `QUEUED` 允许取消
-     - 成功后状态变为 `CANCELLED`
-   - 返回: `Result<AgentTaskVO>`
+### 2) 本阶段方案
 
-## requestId 幂等设计
+- 引入 `outbox_message` 本地消息表
+- 在 `createTask` 的同一数据库事务中同时写入：
+  - `agent_task`
+  - `outbox_message`（`TASK_CREATED` 事件，`PENDING` 状态）
+- 后续由 Dispatcher 扫描 `PENDING` 消息并投递 MQ（Phase 5 接入 RabbitMQ）
 
-- 数据库唯一索引：`uk_user_request (user_id, request_id)`
-- 业务流程：
-  - 创建前先按 `(user_id, request_id)` 查询
-  - 若存在，直接返回已有任务
-  - 若并发插入触发 `DuplicateKeyException`，重新查询并返回已有任务
-- 该方案不依赖内存判断，由数据库唯一约束兜底并发场景
+### 3) 本阶段不做
 
-## 基础任务状态机
+- RabbitMQ 实际投递
+- Worker 消费
+- Docker 执行
+- SSE 日志推送
+- Python Agent 调用
 
-本阶段允许（和预留）的状态流转：
+## 现有接口（路径保持不变）
 
-- 本阶段已实现取消流转：
-  - `WAITING_DISPATCH -> CANCELLED`
-  - `QUEUED -> CANCELLED`
-- 后续阶段预留：
-  - `WAITING_DISPATCH -> QUEUED`
-  - `QUEUED -> RUNNING`
-  - `RUNNING -> AGENT_FIXING`
-  - `AGENT_FIXING -> RETESTING`
-  - `RETESTING -> SUCCESS`
-  - `RUNNING -> SUCCESS`
-  - `RUNNING -> FAILED`
-  - `RUNNING -> TIMEOUT`
+- `POST /api/auth/register`
+- `POST /api/auth/login`
+- `GET /api/users/me`
+- `POST /api/tasks`
+- `GET /api/tasks/{id}`
+- `GET /api/tasks`
+- `POST /api/tasks/{id}/cancel`
+
+## Outbox 表结构
+
+新增表：`outbox_message`
+
+关键字段：
+
+- `message_id`：业务唯一消息 ID（UUID）
+- `aggregate_type`：聚合类型（当前固定 `AGENT_TASK`）
+- `aggregate_id`：聚合主键（当前为 `taskId`）
+- `event_type`：事件类型（当前 `TASK_CREATED`）
+- `payload`：JSON 事件载荷
+- `status`：消息状态（`PENDING` / `SENT` / `FAILED`）
+- `retry_count`：重试次数
+- `max_retry`：最大重试次数
+- `next_retry_at`：下次可投递时间
+
+## Outbox Dispatcher（当前行为）
+
+- 提供手动方法：`dispatchPendingMessagesOnce()`
+- 扫描条件：`status=PENDING` 且 `next_retry_at <= now`
+- 排序与批次：按 `created_at` 升序，每次最多 20 条
+- 本阶段默认行为：仅打印“would dispatch”日志，不自动改状态
+
+## 与 Phase 5 的关系
+
+- Phase 5 会把 Dispatcher 的“模拟发送”替换为真实 RabbitMQ 投递
+- 并根据投递结果更新 outbox 状态（`SENT` / `FAILED` 与重试策略）
 
 ## 数据表
 
-本阶段包含两张表：
+当前核心表：
 
 - `user`
 - `agent_task`
-
-`agent_task` 索引设计：
-
-- 唯一索引: (`user_id`, `request_id`) 用于幂等
-- 普通索引: (`status`, `created_at`)
-- 普通索引: (`user_id`, `status`)
-- `version` 字段用于后续乐观锁
+- `outbox_message`
 
 ## 快速开始
 
-1. 准备 MySQL/Redis/RabbitMQ 本地环境（或修改配置）。
-2. 执行 `docs/sql/init.sql` 初始化数据库。
+1. 准备 MySQL/Redis/RabbitMQ 本地环境（或修改配置）
+2. 执行 `docs/sql/init.sql` 初始化数据库
 3. 编译项目：
    - `mvn clean package`
 4. 启动项目：
@@ -151,7 +129,6 @@
 
 ## 后续阶段规划
 
-- Phase 4: Outbox 本地消息表，解决 DB 与 MQ 最终一致性
 - Phase 5: RabbitMQ 异步任务分发
 - Phase 6: Worker 抢占 + 租约机制
 - Phase 7: 任务日志 + SSE 实时推送
@@ -159,16 +136,3 @@
 - Phase 9: Docker 沙盒执行
 - Phase 10: 评测报告 + 指标统计
 - Phase 11: Redis 限流 + JMeter 压测 + README / 简历沉淀
-
-## 说明
-
-当前阶段刻意不实现以下能力：
-
-- Outbox 模式
-- RabbitMQ 消费处理
-- Worker 执行器
-- SSE 推送
-- Docker 沙盒
-- Python Agent 实际调用
-
-以上将在后续阶段逐步落地。
