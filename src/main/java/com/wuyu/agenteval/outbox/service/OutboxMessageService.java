@@ -12,7 +12,9 @@ public interface OutboxMessageService {
 
     List<OutboxMessageEntity> listDispatchablePendingMessages(LocalDateTime now, int limit);
 
-    boolean markAsSent(Long outboxId);
+    void markAsSent(Long outboxId);
 
-    boolean markAsFailed(Long outboxId, String errorMessage, LocalDateTime nextRetryAt);
+    void markAsFailedOrPendingRetry(Long outboxId, String errorMessage);
+
+    void markAsSkipped(Long outboxId, String reason);
 }

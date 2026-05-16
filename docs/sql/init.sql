@@ -24,6 +24,10 @@ CREATE TABLE IF NOT EXISTS `agent_task` (
     `status` VARCHAR(32) NOT NULL,
     `error_message` VARCHAR(1000) DEFAULT NULL,
     `version` INT NOT NULL DEFAULT 0,
+    `worker_id` VARCHAR(128) DEFAULT NULL,
+    `lease_until` DATETIME DEFAULT NULL,
+    `heartbeat_at` DATETIME DEFAULT NULL,
+    `attempt_count` INT NOT NULL DEFAULT 0,
     `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     `started_at` DATETIME DEFAULT NULL,
@@ -32,7 +36,9 @@ CREATE TABLE IF NOT EXISTS `agent_task` (
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_user_request` (`user_id`, `request_id`),
     KEY `idx_status_created_at` (`status`, `created_at`),
-    KEY `idx_user_status` (`user_id`, `status`)
+    KEY `idx_user_status` (`user_id`, `status`),
+    KEY `idx_worker_lease` (`worker_id`, `lease_until`),
+    KEY `idx_status_lease` (`status`, `lease_until`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS `outbox_message` (

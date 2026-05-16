@@ -27,50 +27,21 @@
 - Lombok
 - Spring Validation
 
-## 当前阶段（Phase 4）
+## 当前阶段（Phase 6）
 
 已完成能力：
 
-- Phase 1 基础骨架（包结构、统一返回、全局异常、基础模块）
-- Phase 2 认证主链路：注册 / 登录 / JWT / BCrypt / UserContext
-- Phase 3 任务基础能力：
-  - 任务创建：`POST /api/tasks`
-  - `requestId` 幂等控制
-  - `user_id + request_id` 唯一索引兜底并发幂等
-  - 任务详情：`GET /api/tasks/{id}`
-  - 任务分页：`GET /api/tasks`
-  - 任务取消：`POST /api/tasks/{id}/cancel`
-  - 基础状态机与取消规则（仅 `WAITING_DISPATCH` / `QUEUED` 可取消）
-- Phase 4 Outbox 本地消息表：
-  - 解决“任务写库成功但后续消息发送失败导致无人执行”的一致性问题
-  - 在创建任务同一事务中写入 `agent_task` 和 `outbox_message`
-  - 新增基础 Dispatcher（扫描 `PENDING`，本阶段仅日志模拟，不接 RabbitMQ）
-
-## Phase 4 设计说明
-
-### 1) 要解决的问题
-
-仅依赖“先写 `agent_task`，再异步发 MQ”会存在一致性风险：
-
-- `agent_task` 创建成功
-- 但 MQ 发送失败
-- 结果任务长期停留在等待状态，后续无人执行
-
-### 2) 本阶段方案
-
-- 引入 `outbox_message` 本地消息表
-- 在 `createTask` 的同一数据库事务中同时写入：
-  - `agent_task`
-  - `outbox_message`（`TASK_CREATED` 事件，`PENDING` 状态）
-- 后续由 Dispatcher 扫描 `PENDING` 消息并投递 MQ（Phase 5 接入 RabbitMQ）
-
-### 3) 本阶段不做
-
-- RabbitMQ 实际投递
-- Worker 消费
-- Docker 执行
-- SSE 日志推送
-- Python Agent 调用
+- Phase 1: 基础骨架
+- Phase 2: 注册 / 登录 / JWT / BCrypt / UserContext
+- Phase 3: 任务创建、幂等、详情、分页、取消、基础状态机
+- Phase 4: Outbox 本地消息表（任务与消息同事务落库）
+- Phase 5: Dispatcher 投递 RabbitMQ（Outbox `PENDING -> SENT`，Task `WAITING_DISPATCH -> QUEUED`）
+- Phase 6: Worker 抢占 + 租约机制
+  - RabbitMQ Consumer 监听 `agent.task.dispatch.queue`
+  - Worker 抢占 `QUEUED -> RUNNING`
+  - 写入 `worker_id`、`lease_until`、`heartbeat_at`，并递增 `attempt_count`
+  - 心跳续约
+  - 过期 `RUNNING` 任务恢复为 `QUEUED` 或 `TIMEOUT`
 
 ## 现有接口（路径保持不变）
 
@@ -82,46 +53,167 @@
 - `GET /api/tasks`
 - `POST /api/tasks/{id}/cancel`
 
-## Outbox 表结构
+## RabbitMQ 配置
 
-新增表：`outbox_message`
+- Exchange: `agent.task.exchange`
+- Queue: `agent.task.dispatch.queue`
+- RoutingKey: `agent.task.created`
 
-关键字段：
+## Worker 抢占设计
 
-- `message_id`：业务唯一消息 ID（UUID）
-- `aggregate_type`：聚合类型（当前固定 `AGENT_TASK`）
-- `aggregate_id`：聚合主键（当前为 `taskId`）
-- `event_type`：事件类型（当前 `TASK_CREATED`）
-- `payload`：JSON 事件载荷
-- `status`：消息状态（`PENDING` / `SENT` / `FAILED`）
-- `retry_count`：重试次数
-- `max_retry`：最大重试次数
-- `next_retry_at`：下次可投递时间
+为什么需要抢占：
 
-## Outbox Dispatcher（当前行为）
+- RabbitMQ 可能重复投递消息
+- 多个 Worker 可能同时收到同一类任务
+- 必须依赖数据库条件更新保证同一时刻只有一个 Worker 抢占成功
 
-- 提供手动方法：`dispatchPendingMessagesOnce()`
-- 扫描条件：`status=PENDING` 且 `next_retry_at <= now`
-- 排序与批次：按 `created_at` 升序，每次最多 20 条
-- 本阶段默认行为：仅打印“would dispatch”日志，不自动改状态
+抢占逻辑（简化）：
 
-## 与 Phase 5 的关系
+1. 监听到 `TASK_CREATED` 消息，读取 `taskId`
+2. 仅当任务状态为 `QUEUED` 时尝试抢占
+3. 使用条件更新（`where id=? and status=QUEUED`）推进到 `RUNNING`
+4. 写入：
+   - `worker_id`
+   - `lease_until = now + leaseSeconds`
+   - `heartbeat_at = now`
+   - `started_at = IFNULL(started_at, now)`
+   - `attempt_count = attempt_count + 1`
+   - `version = version + 1`
+5. 更新成功（影响 1 行）才算抢占成功
 
-- Phase 5 会把 Dispatcher 的“模拟发送”替换为真实 RabbitMQ 投递
-- 并根据投递结果更新 outbox 状态（`SENT` / `FAILED` 与重试策略）
+## 租约与心跳设计
 
-## 数据表
+为什么需要租约：
 
-当前核心表：
+- Worker 可能宕机
+- 没有租约时任务可能永久卡在 `RUNNING`
 
-- `user`
-- `agent_task`
-- `outbox_message`
+机制：
+
+- 任务被抢占后写入 `lease_until`
+- 心跳定时刷新 `heartbeat_at` 与 `lease_until`
+- 条件：仅更新当前 `worker_id` 持有、且仍 `RUNNING`、且租约未过期的任务
+
+## 过期恢复逻辑
+
+扫描 `status=RUNNING and lease_until < now`：
+
+- 若 `attempt_count < max_attempt_count`：
+  - `RUNNING -> QUEUED`
+  - 清空 `worker_id` / `lease_until` / `heartbeat_at`
+  - 写 `error_message = worker lease expired, requeued`
+- 若 `attempt_count >= max_attempt_count`：
+  - `RUNNING -> TIMEOUT`
+  - `finished_at = now`
+  - 写 `error_message = worker lease expired and max attempts reached`
+
+## 数据库变更（Phase 6）
+
+`agent_task` 新增字段：
+
+- `worker_id` VARCHAR(128)
+- `lease_until` DATETIME
+- `heartbeat_at` DATETIME
+- `attempt_count` INT NOT NULL DEFAULT 0
+
+新增索引：
+
+- `idx_worker_lease (worker_id, lease_until)`
+- `idx_status_lease (status, lease_until)`
+
+脚本说明：
+
+- 新库：`docs/sql/init.sql` 已包含新字段与索引
+- 旧库迁移：`docs/sql/phase6_alter_agent_task.sql`
+- 注意：迁移脚本使用普通 `ALTER TABLE ADD COLUMN/ADD KEY`，若重复执行可能出现 duplicate column/index 错误，请先检查后执行
+
+## Worker 配置
+
+```yaml
+worker:
+  enabled: false
+  worker-id: local-worker-1
+  lease-seconds: 60
+  heartbeat-interval-ms: 10000
+  max-attempt-count: 3
+  recover-expired-enabled: false
+  recover-fixed-delay-ms: 15000
+```
+
+说明：
+
+- `worker.enabled` 默认 `false`
+- `worker.enabled=true` 才启用监听与心跳
+- `recover-expired-enabled` 默认 `false`
+- `worker-id` 未配置时会自动生成（hostname + pid + suffix）
+
+## Ack 策略说明
+
+当前阶段使用默认自动 ack（未引入手动 ack 和死信队列）。
+
+- 通过数据库状态机与条件更新保证幂等与并发安全
+- 监听器内部捕获异常并记录日志，避免消费者线程异常退出
+- 后续可增强为手动 ack + 死信队列
+
+## 本阶段不做
+
+- Python Agent 调用
+- Docker 执行
+- SSE 日志
+- 报告生成
+- 复杂多机调度中心
+
+## 测试建议（Phase 6）
+
+前置：
+
+1. RabbitMQ 启动
+2. MySQL 启动
+3. 执行 `docs/sql/phase6_alter_agent_task.sql`（旧库）或使用新 `init.sql`
+
+测试 1：Worker 抢占
+
+1. 先启动：`--outbox.dispatcher.enabled=true --worker.enabled=false`，创建任务让其进入 `QUEUED`
+2. 再启动：`--outbox.dispatcher.enabled=false --worker.enabled=true --worker.worker-id=local-worker-1`
+3. 等待消费后检查：
+   - `agent_task.status = RUNNING`
+   - `worker_id = local-worker-1`
+   - `lease_until`、`heartbeat_at` 非空
+   - `attempt_count >= 1`
+
+测试 2：重复消息幂等
+
+- 重复投递同一 `taskId` 消息
+- 因任务已 `RUNNING`，不会再次成功抢占
+- `attempt_count` 不应异常连续增长
+
+测试 3：租约过期恢复
+
+1. 手动把 `lease_until` 改成过去时间
+2. 启动参数增加 `--worker.recover-expired-enabled=true`
+3. 等待恢复调度后检查：
+   - `attempt_count < max`：`RUNNING -> QUEUED`，并清空 worker/lease/heartbeat
+   - `attempt_count >= max`：`RUNNING -> TIMEOUT`，`finished_at` 非空
+
+测试 4：Phase 5 回归
+
+- Dispatcher 仍能推动 `WAITING_DISPATCH -> QUEUED`
+- Outbox 仍能 `PENDING -> SENT`
+
+测试 5：Phase 3 回归
+
+- 任务详情、分页仍可用
+- 未登录访问 `/api/tasks` 仍为 401
+
+## 与 Phase 7 的关系
+
+- Phase 7 将实现任务日志 + SSE 实时推送，展示 Worker 执行过程
+- Phase 8 才对接 Python Coding Agent
 
 ## 快速开始
 
 1. 准备 MySQL/Redis/RabbitMQ 本地环境（或修改配置）
-2. 执行 `docs/sql/init.sql` 初始化数据库
+2. 初始化数据库（新库 `init.sql`；旧库执行 Phase 6 迁移）
 3. 编译项目：
    - `mvn clean package`
 4. 启动项目：
@@ -129,8 +221,6 @@
 
 ## 后续阶段规划
 
-- Phase 5: RabbitMQ 异步任务分发
-- Phase 6: Worker 抢占 + 租约机制
 - Phase 7: 任务日志 + SSE 实时推送
 - Phase 8: 对接 Python Coding Agent
 - Phase 9: Docker 沙盒执行

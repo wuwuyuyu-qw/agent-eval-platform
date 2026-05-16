@@ -31,6 +31,14 @@ public class AgentTaskEntity {
 
     private Integer version;
 
+    private String workerId;
+
+    private LocalDateTime leaseUntil;
+
+    private LocalDateTime heartbeatAt;
+
+    private Integer attemptCount;
+
     private LocalDateTime createdAt;
 
     private LocalDateTime updatedAt;

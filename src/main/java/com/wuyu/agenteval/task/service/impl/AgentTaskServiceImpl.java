@@ -148,6 +148,33 @@ public class AgentTaskServiceImpl implements AgentTaskService {
         return toVO(cancelled);
     }
 
+    @Override
+    public AgentTaskEntity getTaskById(Long taskId) {
+        return agentTaskMapper.selectById(taskId);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public boolean markQueuedIfWaitingDispatch(Long taskId) {
+        AgentTaskEntity taskEntity = agentTaskMapper.selectById(taskId);
+        if (taskEntity == null) {
+            return false;
+        }
+
+        TaskStatus currentStatus = TaskStatus.fromValue(taskEntity.getStatus());
+        if (currentStatus != TaskStatus.WAITING_DISPATCH) {
+            return false;
+        }
+
+        taskStatusMachine.checkTransit(currentStatus, TaskStatus.QUEUED);
+
+        int updated = agentTaskMapper.update(null, new UpdateWrapper<AgentTaskEntity>()
+                .eq("id", taskId)
+                .eq("status", TaskStatus.WAITING_DISPATCH.name())
+                .set("status", TaskStatus.QUEUED.name()));
+        return updated == 1;
+    }
+
     private AgentTaskEntity findByUserIdAndRequestId(Long userId, String requestId) {
         return agentTaskMapper.selectOne(new LambdaQueryWrapper<AgentTaskEntity>()
                 .eq(AgentTaskEntity::getUserId, userId)

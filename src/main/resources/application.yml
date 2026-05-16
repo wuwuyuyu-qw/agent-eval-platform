@@ -21,6 +21,32 @@ spring:
     username: guest
     password: guest
     virtual-host: /
+    publisher-confirm-type: correlated
+    publisher-returns: true
+    template:
+      mandatory: true
+
+app:
+  rabbitmq:
+    task:
+      exchange: agent.task.exchange
+      queue: agent.task.dispatch.queue
+      routing-key: agent.task.created
+
+outbox:
+  dispatcher:
+    enabled: false
+    fixed-delay-ms: 5000
+    batch-size: 20
+
+worker:
+  enabled: false
+  worker-id: local-worker-1
+  lease-seconds: 60
+  heartbeat-interval-ms: 10000
+  max-attempt-count: 3
+  recover-expired-enabled: false
+  recover-fixed-delay-ms: 15000
 
 mybatis-plus:
   configuration:

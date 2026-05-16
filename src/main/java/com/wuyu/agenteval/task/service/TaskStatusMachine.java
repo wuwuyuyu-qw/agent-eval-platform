@@ -21,10 +21,12 @@ public class TaskStatusMachine {
     public TaskStatusMachine() {
         allow(TaskStatus.WAITING_DISPATCH, TaskStatus.CANCELLED);
         allow(TaskStatus.QUEUED, TaskStatus.CANCELLED);
+        allow(TaskStatus.QUEUED, TaskStatus.TIMEOUT);
 
         // Reserved transitions for next phases.
         allow(TaskStatus.WAITING_DISPATCH, TaskStatus.QUEUED);
         allow(TaskStatus.QUEUED, TaskStatus.RUNNING);
+        allow(TaskStatus.RUNNING, TaskStatus.QUEUED);
         allow(TaskStatus.RUNNING, TaskStatus.AGENT_FIXING);
         allow(TaskStatus.AGENT_FIXING, TaskStatus.RETESTING);
         allow(TaskStatus.RETESTING, TaskStatus.SUCCESS);

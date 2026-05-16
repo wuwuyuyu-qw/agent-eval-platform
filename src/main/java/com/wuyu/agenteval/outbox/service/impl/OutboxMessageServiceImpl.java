@@ -17,6 +17,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
 import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -30,7 +31,7 @@ public class OutboxMessageServiceImpl implements OutboxMessageService {
     private static final int DEFAULT_MAX_RETRY = 5;
     private static final int DEFAULT_DISPATCH_QUERY_LIMIT = 20;
     private static final int MAX_DISPATCH_QUERY_LIMIT = 100;
-    private static final int RETRY_DELAY_MINUTES = 1;
+    private static final int MAX_BACKOFF_SECONDS = 60;
 
     private final OutboxMessageMapper outboxMessageMapper;
     private final ObjectMapper objectMapper;
@@ -70,41 +71,56 @@ public class OutboxMessageServiceImpl implements OutboxMessageService {
     }
 
     @Override
-    public boolean markAsSent(Long outboxId) {
+    public void markAsSent(Long outboxId) {
         if (outboxId == null) {
-            return false;
+            return;
         }
-        int updated = outboxMessageMapper.update(null, new LambdaUpdateWrapper<OutboxMessageEntity>()
+        outboxMessageMapper.update(null, new LambdaUpdateWrapper<OutboxMessageEntity>()
                 .eq(OutboxMessageEntity::getId, outboxId)
                 .eq(OutboxMessageEntity::getStatus, OutboxMessageStatus.PENDING.name())
                 .set(OutboxMessageEntity::getStatus, OutboxMessageStatus.SENT.name())
                 .set(OutboxMessageEntity::getSentAt, LocalDateTime.now())
                 .set(OutboxMessageEntity::getErrorMessage, null));
-        return updated == 1;
     }
 
     @Override
-    public boolean markAsFailed(Long outboxId, String errorMessage, LocalDateTime nextRetryAt) {
+    public void markAsFailedOrPendingRetry(Long outboxId, String errorMessage) {
         if (outboxId == null) {
-            return false;
+            return;
         }
 
         OutboxMessageEntity current = outboxMessageMapper.selectById(outboxId);
         if (current == null) {
-            return false;
+            return;
         }
 
         int nextRetryCount = (current.getRetryCount() == null ? 0 : current.getRetryCount()) + 1;
-        LocalDateTime retryAt = nextRetryAt == null ? LocalDateTime.now().plusMinutes(RETRY_DELAY_MINUTES) : nextRetryAt;
+        int maxRetry = current.getMaxRetry() == null ? DEFAULT_MAX_RETRY : current.getMaxRetry();
+        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime retryAt = now.plusSeconds(computeBackoffSeconds(nextRetryCount));
         String normalizedError = StringUtils.hasText(errorMessage) ? trimError(errorMessage) : "dispatch failed";
+        boolean reachMaxRetry = nextRetryCount >= maxRetry;
 
-        int updated = outboxMessageMapper.update(null, new LambdaUpdateWrapper<OutboxMessageEntity>()
+        outboxMessageMapper.update(null, new LambdaUpdateWrapper<OutboxMessageEntity>()
                 .eq(OutboxMessageEntity::getId, outboxId)
-                .set(OutboxMessageEntity::getStatus, OutboxMessageStatus.FAILED.name())
+                .set(OutboxMessageEntity::getStatus, reachMaxRetry ? OutboxMessageStatus.FAILED.name() : OutboxMessageStatus.PENDING.name())
                 .set(OutboxMessageEntity::getRetryCount, nextRetryCount)
-                .set(OutboxMessageEntity::getNextRetryAt, retryAt)
+                .set(OutboxMessageEntity::getNextRetryAt, reachMaxRetry ? now.truncatedTo(ChronoUnit.SECONDS) : retryAt)
+                .set(OutboxMessageEntity::getSentAt, null)
                 .set(OutboxMessageEntity::getErrorMessage, normalizedError));
-        return updated == 1;
+    }
+
+    @Override
+    public void markAsSkipped(Long outboxId, String reason) {
+        if (outboxId == null) {
+            return;
+        }
+        String normalizedReason = StringUtils.hasText(reason) ? trimError(reason) : "skipped";
+        outboxMessageMapper.update(null, new LambdaUpdateWrapper<OutboxMessageEntity>()
+                .eq(OutboxMessageEntity::getId, outboxId)
+                .set(OutboxMessageEntity::getStatus, OutboxMessageStatus.SKIPPED.name())
+                .set(OutboxMessageEntity::getErrorMessage, normalizedReason)
+                .set(OutboxMessageEntity::getSentAt, null));
     }
 
     private String buildTaskCreatedPayload(AgentTaskEntity task) {
@@ -131,5 +147,11 @@ public class OutboxMessageServiceImpl implements OutboxMessageService {
 
     private String trimError(String errorMessage) {
         return errorMessage.length() <= 1000 ? errorMessage : errorMessage.substring(0, 1000);
+    }
+
+    private int computeBackoffSeconds(int retryCount) {
+        int exponent = Math.max(0, retryCount);
+        int power = exponent >= 30 ? Integer.MAX_VALUE : (1 << exponent);
+        return Math.min(MAX_BACKOFF_SECONDS, power);
     }
 }
