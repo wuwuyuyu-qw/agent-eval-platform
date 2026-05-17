@@ -270,6 +270,7 @@ public class DockerAgentExecutor implements AgentExecutor {
         placeholders.put("branchName", normalizeValue(request == null ? null : request.getBranchName(), ""));
         placeholders.put("taskType", normalizeValue(request == null ? null : request.getTaskType(), ""));
         placeholders.put("workerId", normalizeValue(request == null ? null : request.getWorkerId(), ""));
+        placeholders.put("taskWorkspace", containerTaskDir);
         placeholders.put("containerWorkspace", containerWorkspace);
         placeholders.put("containerTaskDir", containerTaskDir);
         placeholders.put("containerAgentHome", containerAgentHome);

@@ -11,6 +11,7 @@ import com.wuyu.agenteval.log.enums.TaskLogEventType;
 import com.wuyu.agenteval.log.enums.TaskLogLevel;
 import com.wuyu.agenteval.log.service.TaskLogService;
 import com.wuyu.agenteval.outbox.service.OutboxMessageService;
+import com.wuyu.agenteval.report.service.TaskReportService;
 import com.wuyu.agenteval.task.dto.CreateTaskDTO;
 import com.wuyu.agenteval.task.entity.AgentTaskEntity;
 import com.wuyu.agenteval.task.enums.TaskStatus;
@@ -41,6 +42,7 @@ public class AgentTaskServiceImpl implements AgentTaskService {
     private final AgentTaskMapper agentTaskMapper;
     private final OutboxMessageService outboxMessageService;
     private final TaskLogService taskLogService;
+    private final TaskReportService taskReportService;
     private final TaskStatusMachine taskStatusMachine;
 
     @Override
@@ -165,6 +167,7 @@ public class AgentTaskServiceImpl implements AgentTaskService {
                 "Task cancelled by user",
                 null
         );
+        generateTaskReportSafely(cancelled.getId());
         return toVO(cancelled);
     }
 
@@ -209,6 +212,14 @@ public class AgentTaskServiceImpl implements AgentTaskService {
             taskLogService.appendLog(taskId, level, eventType, message, workerId);
         } catch (Exception ex) {
             log.warn("Append task log failed but main flow continues, taskId={}, eventType={}", taskId, eventType, ex);
+        }
+    }
+
+    private void generateTaskReportSafely(Long taskId) {
+        try {
+            taskReportService.generateReportForFinishedTask(taskId);
+        } catch (Exception ex) {
+            log.warn("Generate task report failed but main flow continues, taskId={}", taskId, ex);
         }
     }
 

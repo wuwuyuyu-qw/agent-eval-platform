@@ -21,6 +21,7 @@ public enum ErrorCode {
     TASK_STATUS_ILLEGAL(40902, "task status transition is illegal"),
     TASK_ACCESS_DENIED(40301, "task access denied"),
     DUPLICATE_REQUEST_HANDLED(40903, "duplicate request has been handled by returning existing task"),
+    REPORT_NOT_READY(40910, "task report is not ready"),
 
     OUTBOX_MESSAGE_CREATE_FAILED(50001, "failed to create outbox message");
 

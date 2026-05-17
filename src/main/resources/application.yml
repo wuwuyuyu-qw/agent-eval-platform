@@ -57,11 +57,14 @@ agent:
     python-path: python
     agent-home: S:/coding_agent
     working-dir: S:/coding_agent
-    command-template: "{python} -m coding_agent --repo {repoUrl} --branch {branchName} --task-type {taskType}"
+    command-template: "{python} {agentHome}/main.py"
     timeout-seconds: 300
     max-log-line-length: 2000
     log-stdout: true
     log-stderr: true
+    task-workspace-root: S:/agent-eval-platform/runtime/tasks
+    cleanup-workspace: false
+    env-allow-list: [ ]
   docker:
     docker-path: docker
     image: python:3.11-slim

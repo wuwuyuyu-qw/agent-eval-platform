@@ -27,7 +27,7 @@
 - Lombok
 - Spring Validation
 
-## 当前阶段（Phase 7）
+## 当前阶段（Phase 11）
 
 已完成能力：
 
@@ -224,10 +224,7 @@ curl.exe -N -H "Authorization: Bearer <token>" "http://127.0.0.1:8080/api/tasks/
 
 ## 后续阶段规划
 
-- Phase 8: 对接 Python Coding Agent
-- Phase 9: Docker 沙盒执行
-- Phase 10: 评测报告 + 指标统计
-- Phase 11: Redis 限流 + JMeter 压测 + README / 简历沉淀
+- Phase 12: Redis 限流 + JMeter 压测 + README / 简历沉淀
 ## Phase 8 新增内容（Python Coding Agent 对接）
 
 ### 1) 只读检查 `S:/coding_agent` 结论
@@ -484,3 +481,158 @@ SSE 实时日志：
 ```powershell
 curl.exe -N -H "Authorization: Bearer <token>" "http://127.0.0.1:8080/api/tasks/<taskId>/logs/stream"
 ```
+
+## Phase 10 新增内容（评测报告 + 任务指标统计）
+
+### 1) Phase 10 做了什么
+
+- 新增 `task_report` 表（一个 task 对应一个 report，`task_id` 唯一）。
+- 新增任务报告接口：`GET /api/tasks/{taskId}/report`。
+- 新增用户指标接口：`GET /api/tasks/metrics/summary`。
+- 报告基于 `agent_task + task_log` 聚合生成。
+- 当前不依赖 Python Agent 真实产物文件，先用数据库状态与日志生成结构化报告。
+
+### 2) task_report 关键字段
+
+- `task_id` / `user_id` / `request_id`
+- `task_status` / `summary`
+- `agent_mode` / `worker_id`
+- `duration_ms` / `started_at` / `finished_at`
+- `total_log_count` / `stdout_count` / `stderr_count` / `error_count` / `warn_count`
+- `last_error_message`
+- `report_json`
+
+### 3) 报告生成时机
+
+- 任务进入终态后自动生成：`SUCCESS / FAILED / TIMEOUT / CANCELLED`。
+- 自动生成接入点：
+  - Worker 终态更新成功后（success/failed/timeout）。
+  - 用户取消任务成功后（cancelled）。
+- 查询接口懒生成：
+  - 若任务已终态但报告不存在，查询时会按当前 task + logs 立即生成并返回。
+  - 若任务非终态，返回 `REPORT_NOT_READY`。
+
+### 4) 指标统计内容
+
+`GET /api/tasks/metrics/summary` 返回：
+- 总任务数、各状态数量
+- 成功率（`successCount / totalTasks`）
+- 平均/最大/最小耗时（基于 started_at + finished_at）
+- 总日志量、warn/error 日志数量
+
+支持可选时间范围参数：
+- `from`：`yyyy-MM-dd HH:mm:ss`
+- `to`：`yyyy-MM-dd HH:mm:ss`
+
+### 5) 安全与隔离
+
+- 报告与统计接口都走 JWT 鉴权。
+- 报告查询严格按 `taskId + userId` 校验归属。
+- 非本人任务统一返回 `TASK_NOT_FOUND`。
+- 统计仅针对当前登录用户。
+
+### 6) 测试命令（PowerShell + SQL）
+
+迁移：
+
+```powershell
+cmd /c "\"C:\Program Files\MySQL\MySQL Server 8.0\bin\mysql.exe\" -u root -p123456 < S:\agent-eval-platform\docs\sql\phase10_create_task_report.sql"
+```
+
+查看表结构：
+
+```sql
+DESC task_report;
+```
+
+Docker fake success 启动：
+
+```powershell
+$env:AGENT_DOCKER_COMMAND_TEMPLATE = "{python} /workspace/docs/scripts/fake_agent_success.py"
+mvn spring-boot:run "-Dspring-boot.run.arguments=--outbox.dispatcher.enabled=true --worker.enabled=true --worker.worker-id=local-worker-1 --agent.execution.enabled=true --agent.execution.mode=docker --agent.docker.network=none"
+```
+
+查询 report：
+
+```powershell
+Invoke-RestMethod -Method Get -Headers @{Authorization="Bearer <token>"} "http://127.0.0.1:8080/api/tasks/<taskId>/report"
+```
+
+查询 metrics：
+
+```powershell
+Invoke-RestMethod -Method Get -Headers @{Authorization="Bearer <token>"} "http://127.0.0.1:8080/api/tasks/metrics/summary"
+```
+
+带时间范围：
+
+```powershell
+Invoke-RestMethod -Method Get -Headers @{Authorization="Bearer <token>"} "http://127.0.0.1:8080/api/tasks/metrics/summary?from=2026-05-01%2000:00:00&to=2026-05-31%2023:59:59"
+```
+
+### 7) 与后续阶段的关系
+
+- 后续 Phase 12 将继续实现：Redis 限流 + JMeter 压测 + README/简历沉淀。
+
+## Phase 11 新增内容（真实调用 coding-agent：local-process + coding-agent 内部 Docker sandbox）
+
+### 1) 只读检查 `S:/coding_agent` 结论
+
+- 目录内存在 `main.py`、`eval_runner.py`、`core/sandbox.py`、`requirements.txt`、`.env.example`。
+- 未发现 `pyproject.toml`、`setup.py`、`setup.cfg`、`cli.py`、`Dockerfile`，未发现明确 `console_scripts` 入口。
+- README 明确示例是 `python main.py`，并要求 Docker 运行（内部 sandbox 依赖 Docker）。
+- `eval_runner.py` 提供 `--dataset`、`--concurrency` 参数，未发现 `repo/branch/task-type/workspace/dry-run` 这类任务执行 CLI 参数。
+- `core/sandbox.py` 使用 `docker` SDK 执行沙盒，说明 coding-agent 自身具备 Docker sandbox 能力。
+- 当前只读检查未发现关闭内部 sandbox 的明确参数（如 `--no-sandbox` / `--disable-docker`）。
+
+### 2) 为什么真实调用优先走 local-process
+
+- 真实 coding-agent 自身已可能调用 Docker。
+- 若 Java 先用 `DockerAgentExecutor`，容器内再跑 coding-agent 的 Docker，会形成 Docker-in-Docker/嵌套 Docker，挂载、权限、网络与资源边界更复杂。
+- 因此本阶段推荐：`agent.execution.mode=local-process`，由 coding-agent 在宿主机进程内自行管理其内部 Docker sandbox。
+- Java 侧 `docker` 模式仍保留给 fake 脚本链路验证，不回滚 Phase 9。
+
+### 3) local-process 新增能力
+
+- 新增任务级 workspace（默认）：`S:/agent-eval-platform/runtime/tasks/task-{taskId}`。
+- 每次执行写入 `task.json`（`taskId/requestId/repoUrl/branchName/taskType/workerId/createdAt`，不含敏感信息）。
+- 新增占位符：`{taskWorkspace}`，可用于把任务目录传给 Python 命令。
+- 新增 `agent.execution.cleanup-workspace`（默认 `false`），默认不清理，便于排障查看输出。
+- 新增 `agent.execution.env-allow-list`（默认空），仅按白名单透传业务环境变量（例如 `OPENAI_API_KEY`、`OPENAI_BASE_URL`），避免把数据库/JWT/RabbitMQ 等敏感配置传入子进程。
+
+### 4) 推荐真实 command-template（基于当前只读结论）
+
+当前仓库未提供明确的“仓库评测型 CLI 参数入口”，因此默认推荐先使用可确认存在的入口：
+
+```yaml
+agent:
+  execution:
+    mode: local-process
+    command-template: "{python} {agentHome}/main.py"
+```
+
+如果你后续确认了 coding-agent 的稳定 CLI（例如支持 `--repo/--branch/--task-type/--workspace`），可直接替换为对应模板，例如：
+
+```yaml
+agent:
+  execution:
+    command-template: "{python} {agentHome}/<your_cli_entry>.py --repo {repoUrl} --branch {branchName} --task-type {taskType} --workspace {taskWorkspace}"
+```
+
+### 5) 真实调用前置与安全提示
+
+- 需要先安装依赖（按 coding-agent README）：`python -m venv .venv`、`pip install -r requirements-dev.txt`。
+- 若使用 OpenAI 能力，需要环境变量 `OPENAI_API_KEY`（可选 `OPENAI_BASE_URL`）。
+- coding-agent 内部 Docker sandbox 依赖本机 Docker Desktop；请先确保 `docker version` 可用。
+- 不要把 API Key 写入代码或提交到 git；使用 PowerShell 会话环境变量注入。
+
+### 6) 真实调用启动示例（local-process）
+
+```powershell
+$env:OPENAI_API_KEY="你的key"
+$env:OPENAI_BASE_URL="https://api.deepseek.com"   # 可选
+$env:AGENT_EXECUTION_COMMAND_TEMPLATE="{python} {agentHome}/main.py"
+mvn spring-boot:run "-Dspring-boot.run.arguments=--outbox.dispatcher.enabled=true --worker.enabled=true --worker.worker-id=local-worker-1 --agent.execution.enabled=true --agent.execution.mode=local-process --agent.execution.env-allow-list[0]=OPENAI_API_KEY --agent.execution.env-allow-list[1]=OPENAI_BASE_URL"
+```
+
+说明：当前若因依赖/API Key/Docker 缺失导致子进程退出非 0，平台会记录 `AGENT_STDERR/AGENT_FAILED`，任务转 `FAILED`，主服务不会崩溃；Phase 10 报告仍可生成失败报告。

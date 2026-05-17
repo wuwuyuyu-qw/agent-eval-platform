@@ -1,5 +1,6 @@
 package com.wuyu.agenteval.agent.service.impl;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.wuyu.agenteval.agent.config.AgentExecutionProperties;
 import com.wuyu.agenteval.agent.dto.AgentExecutionRequest;
 import com.wuyu.agenteval.agent.dto.AgentExecutionResult;
@@ -16,14 +17,23 @@ import org.springframework.util.StringUtils;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.Charset;
+import java.nio.file.FileVisitResult;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -37,27 +47,50 @@ public class LocalProcessAgentExecutor implements AgentExecutor {
 
     private static final long STREAM_JOIN_TIMEOUT_SECONDS = 5L;
     private static final long DESTROY_GRACE_SECONDS = 3L;
+    private static final Set<String> ESSENTIAL_ENV_KEYS = Set.of(
+            "PATH",
+            "PATHEXT",
+            "SYSTEMROOT",
+            "WINDIR",
+            "COMSPEC",
+            "TEMP",
+            "TMP",
+            "USERPROFILE",
+            "HOME"
+    );
 
     private final AgentExecutionProperties agentExecutionProperties;
     private final CommandTemplateRenderer commandTemplateRenderer;
     private final TaskLogService taskLogService;
+    private final ObjectMapper objectMapper;
 
     @Override
     public AgentExecutionResult execute(AgentExecutionRequest request) {
         Instant start = Instant.now();
         Long taskId = request == null ? null : request.getTaskId();
         String workerId = request == null ? null : request.getWorkerId();
+        Path taskWorkspace;
+
+        try {
+            taskWorkspace = prepareTaskWorkspace(request);
+        } catch (Exception ex) {
+            String error = "prepare local workspace failed: " + ex.getMessage();
+            appendTaskLogSafely(taskId, TaskLogLevel.ERROR.name(), TaskLogEventType.AGENT_FAILED.name(), error, workerId);
+            return AgentExecutionResult.failed(-1, truncate(error), durationMs(start));
+        }
 
         List<String> args;
         try {
-            args = buildCommandArgs(request);
+            args = buildCommandArgs(request, taskWorkspace);
         } catch (Exception ex) {
+            cleanupWorkspaceQuietly(taskWorkspace);
             String error = "render command failed: " + ex.getMessage();
             appendTaskLogSafely(taskId, TaskLogLevel.ERROR.name(), TaskLogEventType.AGENT_FAILED.name(), error, workerId);
             return AgentExecutionResult.failed(-1, truncate(error), durationMs(start));
         }
 
         if (args.isEmpty()) {
+            cleanupWorkspaceQuietly(taskWorkspace);
             String error = "agent command args is empty";
             appendTaskLogSafely(taskId, TaskLogLevel.ERROR.name(), TaskLogEventType.AGENT_FAILED.name(), error, workerId);
             return AgentExecutionResult.failed(-1, truncate(error), durationMs(start));
@@ -83,6 +116,7 @@ public class LocalProcessAgentExecutor implements AgentExecutor {
         Future<?> stderrFuture = null;
         try {
             ProcessBuilder processBuilder = new ProcessBuilder(args);
+            configureProcessEnvironment(processBuilder);
             String workingDir = resolveWorkingDir();
             if (StringUtils.hasText(workingDir)) {
                 processBuilder.directory(new File(workingDir));
@@ -159,10 +193,11 @@ public class LocalProcessAgentExecutor implements AgentExecutor {
             return AgentExecutionResult.failed(-1, truncate(error), durationMs(start));
         } finally {
             streamExecutor.shutdownNow();
+            cleanupWorkspaceQuietly(taskWorkspace);
         }
     }
 
-    private List<String> buildCommandArgs(AgentExecutionRequest request) {
+    private List<String> buildCommandArgs(AgentExecutionRequest request, Path taskWorkspace) {
         Map<String, String> placeholders = new HashMap<>();
         placeholders.put("python", normalizeValue(agentExecutionProperties.getPythonPath(), "python"));
         placeholders.put("agentHome", normalizeValue(agentExecutionProperties.getAgentHome(), ""));
@@ -172,7 +207,69 @@ public class LocalProcessAgentExecutor implements AgentExecutor {
         placeholders.put("taskId", request == null || request.getTaskId() == null ? "" : String.valueOf(request.getTaskId()));
         placeholders.put("requestId", normalizeValue(request == null ? null : request.getRequestId(), ""));
         placeholders.put("workerId", normalizeValue(request == null ? null : request.getWorkerId(), ""));
+        placeholders.put("taskWorkspace", taskWorkspace == null ? "" : taskWorkspace.toAbsolutePath().normalize().toString());
         return commandTemplateRenderer.renderToArgs(agentExecutionProperties.getCommandTemplate(), placeholders);
+    }
+
+    private Path prepareTaskWorkspace(AgentExecutionRequest request) throws IOException {
+        String rootPath = normalizeValue(agentExecutionProperties.getTaskWorkspaceRoot(), "S:/agent-eval-platform/runtime/tasks");
+        Path root = Path.of(rootPath).toAbsolutePath().normalize();
+        Files.createDirectories(root);
+
+        Long taskId = request == null ? null : request.getTaskId();
+        String dirName = taskId == null ? "task-unknown-" + UUID.randomUUID().toString().substring(0, 8) : "task-" + taskId;
+        Path taskWorkspace = root.resolve(dirName).normalize();
+        if (!taskWorkspace.startsWith(root)) {
+            throw new IllegalStateException("task workspace is outside task-workspace-root");
+        }
+        Files.createDirectories(taskWorkspace);
+
+        Map<String, Object> metadata = new HashMap<>();
+        metadata.put("taskId", request == null ? null : request.getTaskId());
+        metadata.put("requestId", request == null ? null : request.getRequestId());
+        metadata.put("repoUrl", request == null ? null : request.getRepoUrl());
+        metadata.put("branchName", request == null ? null : request.getBranchName());
+        metadata.put("taskType", request == null ? null : request.getTaskType());
+        metadata.put("workerId", request == null ? null : request.getWorkerId());
+        metadata.put("createdAt", LocalDateTime.now().toString());
+        objectMapper.writeValue(taskWorkspace.resolve("task.json").toFile(), metadata);
+        return taskWorkspace;
+    }
+
+    private void configureProcessEnvironment(ProcessBuilder processBuilder) {
+        Map<String, String> env = processBuilder.environment();
+        Map<String, String> systemEnv = System.getenv();
+        env.clear();
+
+        for (String key : ESSENTIAL_ENV_KEYS) {
+            String value = findEnvValueIgnoreCase(systemEnv, key);
+            if (value != null) {
+                env.put(key, value);
+            }
+        }
+
+        if (agentExecutionProperties.getEnvAllowList() == null || agentExecutionProperties.getEnvAllowList().isEmpty()) {
+            return;
+        }
+        for (String key : agentExecutionProperties.getEnvAllowList()) {
+            if (!StringUtils.hasText(key)) {
+                continue;
+            }
+            String normalizedKey = key.trim();
+            String value = findEnvValueIgnoreCase(systemEnv, normalizedKey);
+            if (value != null) {
+                env.put(normalizedKey, value);
+            }
+        }
+    }
+
+    private String findEnvValueIgnoreCase(Map<String, String> systemEnv, String key) {
+        for (Map.Entry<String, String> entry : systemEnv.entrySet()) {
+            if (entry.getKey().equalsIgnoreCase(key)) {
+                return entry.getValue();
+            }
+        }
+        return null;
     }
 
     private void consumeStream(
@@ -228,6 +325,36 @@ public class LocalProcessAgentExecutor implements AgentExecutor {
             return agentExecutionProperties.getAgentHome().trim();
         }
         return null;
+    }
+
+    private void cleanupWorkspaceQuietly(Path taskWorkspace) {
+        if (taskWorkspace == null || !agentExecutionProperties.isCleanupWorkspace()) {
+            return;
+        }
+        try {
+            deleteRecursively(taskWorkspace);
+        } catch (Exception ex) {
+            log.warn("Cleanup local task workspace failed: {}", taskWorkspace, ex);
+        }
+    }
+
+    private void deleteRecursively(Path root) throws IOException {
+        if (root == null || !Files.exists(root)) {
+            return;
+        }
+        Files.walkFileTree(root, new SimpleFileVisitor<>() {
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                Files.deleteIfExists(file);
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult postVisitDirectory(Path dir, IOException exc) throws IOException {
+                Files.deleteIfExists(dir);
+                return FileVisitResult.CONTINUE;
+            }
+        });
     }
 
     private String truncate(String text) {

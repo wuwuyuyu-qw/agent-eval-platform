@@ -4,6 +4,9 @@ import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.stereotype.Component;
 
+import java.util.ArrayList;
+import java.util.List;
+
 @Data
 @Component
 @ConfigurationProperties(prefix = "agent.execution")
@@ -19,7 +22,7 @@ public class AgentExecutionProperties {
 
     private String workingDir = "S:/coding_agent";
 
-    private String commandTemplate = "{python} -m coding_agent --repo {repoUrl} --branch {branchName} --task-type {taskType}";
+    private String commandTemplate = "{python} {agentHome}/main.py";
 
     private long timeoutSeconds = 300L;
 
@@ -28,4 +31,10 @@ public class AgentExecutionProperties {
     private boolean logStdout = true;
 
     private boolean logStderr = true;
+
+    private String taskWorkspaceRoot = "S:/agent-eval-platform/runtime/tasks";
+
+    private boolean cleanupWorkspace = false;
+
+    private List<String> envAllowList = new ArrayList<>();
 }

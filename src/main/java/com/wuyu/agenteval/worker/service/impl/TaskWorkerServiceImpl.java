@@ -9,6 +9,7 @@ import com.wuyu.agenteval.agent.service.AgentExecutor;
 import com.wuyu.agenteval.log.enums.TaskLogEventType;
 import com.wuyu.agenteval.log.enums.TaskLogLevel;
 import com.wuyu.agenteval.log.service.TaskLogService;
+import com.wuyu.agenteval.report.service.TaskReportService;
 import com.wuyu.agenteval.task.entity.AgentTaskEntity;
 import com.wuyu.agenteval.task.enums.TaskStatus;
 import com.wuyu.agenteval.task.mapper.AgentTaskMapper;
@@ -37,6 +38,7 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
     private final TaskStatusMachine taskStatusMachine;
     private final WorkerProperties workerProperties;
     private final TaskLogService taskLogService;
+    private final TaskReportService taskReportService;
     private final AgentExecutionProperties agentExecutionProperties;
     private final AgentExecutor agentExecutor;
 
@@ -319,6 +321,7 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
                     "Task finished successfully",
                     workerId
             );
+            generateTaskReportSafely(taskId);
         }
         return updated == 1;
     }
@@ -347,6 +350,7 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
                     normalizedError,
                     workerId
             );
+            generateTaskReportSafely(taskId);
         }
         return updated == 1;
     }
@@ -375,6 +379,7 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
                     normalizedError,
                     workerId
             );
+            generateTaskReportSafely(taskId);
         }
         return updated == 1;
     }
@@ -468,6 +473,14 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
             taskLogService.appendLog(taskId, level, eventType, message, workerId);
         } catch (Exception ex) {
             log.warn("Append worker task log failed, taskId={}, eventType={}", taskId, eventType, ex);
+        }
+    }
+
+    private void generateTaskReportSafely(Long taskId) {
+        try {
+            taskReportService.generateReportForFinishedTask(taskId);
+        } catch (Exception ex) {
+            log.warn("Generate task report failed but main flow continues, taskId={}", taskId, ex);
         }
     }
 }
