@@ -8,6 +8,8 @@ target/
 
 # logs
 *.log
+*.tmp
+*.hprof
 
 # OS
 .DS_Store
@@ -15,7 +17,14 @@ Thumbs.db
 
 # local env
 .env
+.env.*
 application-local.yml
 
 # Maven
 .mvn/wrapper/maven-wrapper.jar
+
+# runtime / perf artifacts
+runtime/
+docs/jmeter/results/
+docs/jmeter/reports/
+*.jtl
