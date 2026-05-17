@@ -1,5 +1,7 @@
 package com.wuyu.agenteval.log.controller;
 
+import com.wuyu.agenteval.common.ratelimit.annotation.RateLimit;
+import com.wuyu.agenteval.common.ratelimit.annotation.RateLimitDimension;
 import com.wuyu.agenteval.common.result.Result;
 import com.wuyu.agenteval.log.service.TaskLogService;
 import com.wuyu.agenteval.log.vo.TaskLogVO;
@@ -29,6 +31,7 @@ public class TaskLogController {
 
     @Operation(summary = "Task logs", description = "Returns task logs of current user in ascending order.")
     @GetMapping("/{taskId}/logs")
+    @RateLimit(name = "task-logs", limit = 120, windowSeconds = 60, dimension = RateLimitDimension.USER)
     public Result<List<TaskLogVO>> listTaskLogs(
             @PathVariable("taskId") Long taskId,
             @RequestParam(required = false) Long afterId,
@@ -38,6 +41,7 @@ public class TaskLogController {
 
     @Operation(summary = "Task log stream", description = "Subscribes task logs via SSE for current user.")
     @GetMapping("/{taskId}/logs/stream")
+    @RateLimit(name = "task-log-stream", limit = 20, windowSeconds = 60, dimension = RateLimitDimension.USER)
     public SseEmitter streamTaskLogs(
             @PathVariable("taskId") Long taskId,
             @RequestParam(required = false) Long lastEventId) {

@@ -22,12 +22,20 @@
 - MySQL
 - Redis
 - RabbitMQ
+- Docker
 - JWT
+- BCrypt
+- SSE
+- JMeter
 - Knife4j (OpenAPI)
 - Lombok
 - Spring Validation
 
-## 当前阶段（Phase 11.5）
+## 总体架构
+
+`Auth -> Task -> Outbox -> RabbitMQ -> Worker -> AgentExecutor -> task_log/SSE -> task_report/metrics`
+
+## 当前阶段（Phase 12）
 
 已完成能力：
 
@@ -38,6 +46,12 @@
 - Phase 5: Dispatcher 投递 RabbitMQ（`PENDING -> SENT`，`WAITING_DISPATCH -> QUEUED`）
 - Phase 6: Worker 抢占 + 租约（`QUEUED -> RUNNING`、心跳、租约过期恢复）
 - Phase 7: 任务日志 + SSE 实时推送
+- Phase 8: local-process 调用 fake Python Agent
+- Phase 9: Java DockerAgentExecutor 调用 fake Python Agent
+- Phase 10: 评测报告 + 指标统计
+- Phase 11: 真实调用 `S:\coding_agent`
+- Phase 11.5: Agent 业务结果语义识别
+- Phase 12: Redis 限流 + JMeter 压测 + README/简历沉淀
 
 ## 现有接口（保持不变）
 
@@ -222,9 +236,12 @@ curl.exe -N -H "Authorization: Bearer <token>" "http://127.0.0.1:8080/api/tasks/
 3. 编译项目：`mvn clean package`
 4. 启动项目：`mvn spring-boot:run`
 
-## 后续阶段规划
+## 后续优化方向
 
-- Phase 12: Redis 限流 + JMeter 压测 + README / 简历沉淀
+- 生产级监控告警（Prometheus + Grafana + Tracing）
+- 限流策略升级（滑动窗口/令牌桶）
+- MQ 手动 ACK + 死信队列 + 重试策略增强
+- 更严格执行隔离（seccomp/cap-drop/只读 rootfs）
 ## Phase 8 新增内容（Python Coding Agent 对接）
 
 ### 1) 只读检查 `S:/coding_agent` 结论
@@ -572,7 +589,7 @@ Invoke-RestMethod -Method Get -Headers @{Authorization="Bearer <token>"} "http:/
 
 ### 7) 与后续阶段的关系
 
-- 后续 Phase 12 将继续实现：Redis 限流 + JMeter 压测 + README/简历沉淀。
+- Phase 12 已补齐限流、压测与文档沉淀；后续可继续做监控告警与容量治理增强。
 
 ## Phase 11 新增内容（真实调用 coding-agent：local-process + coding-agent 内部 Docker sandbox）
 
@@ -726,3 +743,160 @@ mvn spring-boot:run "-Dspring-boot.run.arguments=--outbox.dispatcher.enabled=tru
 ```
 
 此时恢复旧行为：`exitCode=0` 仍按 `SUCCESS` 处理。
+
+## Phase 12 新增内容（Redis 限流 + JMeter 压测 + README/简历沉淀）
+
+### 1) 做了什么
+
+- 新增基于 Redis 的固定窗口限流（AOP + 注解 + Lua 原子脚本）。
+- 对关键接口加了限流规则，超限统一返回 `RATE_LIMIT_EXCEEDED` 且 HTTP 429。
+- 新增 JMeter 冒烟与限流压测脚本：
+  - `docs/jmeter/agent-eval-platform-smoke.jmx`
+  - `docs/jmeter/agent-eval-platform-rate-limit.jmx`
+- 新增压测说明：`docs/jmeter/README.md`
+- 新增简历沉淀文档：`docs/resume/project-description.md`
+
+### 2) 限流实现说明
+
+- 注解：`@RateLimit(name, limit, windowSeconds, dimension, includePath)`  
+- 维度：
+  - `USER`
+  - `IP`
+  - `USER_OR_IP`
+- Key 结构：
+  - `agent-eval:rate-limit:{name}:{dimension}:{identity}:{window}:{path?}`
+- Redis 脚本（Lua）逻辑：
+  - `INCR`
+  - 首次计数时 `EXPIRE`
+  - `count > limit` 返回拒绝
+
+### 3) 限流配置
+
+```yaml
+app:
+  rate-limit:
+    enabled: true
+    fail-open: true
+    key-prefix: agent-eval:rate-limit
+    default-window-seconds: 60
+    default-limit: 60
+```
+
+说明：
+- `enabled=false`：关闭限流。
+- `fail-open=true`：Redis 不可用时放行（开发环境友好）。
+- 生产可按策略改为 `fail-open=false`。
+
+### 4) 已加限流的接口
+
+- `POST /api/auth/login`：`10/60s`，按 `IP`
+- `POST /api/auth/register`：`5/60s`，按 `IP`
+- `POST /api/tasks`：`10/60s`，按 `USER_OR_IP`
+- `GET /api/tasks`：`120/60s`，按 `USER`
+- `GET /api/tasks/{taskId}/logs`：`120/60s`，按 `USER`
+- `GET /api/tasks/{taskId}/logs/stream`：`20/60s`，按 `USER`（限制连接建立频率）
+- `GET /api/tasks/{taskId}/report`：`120/60s`，按 `USER`
+- `GET /api/tasks/metrics/summary`：`60/60s`，按 `USER`
+
+### 5) Redis 不可用时行为
+
+- 当 `app.rate-limit.fail-open=true`：
+  - 记录告警日志
+  - 接口放行，不阻塞业务
+- 当 `app.rate-limit.fail-open=false`：
+  - 限流服务返回拒绝，接口返回 429
+
+### 6) HTTP 429 返回
+
+- 新增错误码：`RATE_LIMIT_EXCEEDED(42900, "too many requests")`
+- 全局异常处理中对该错误码返回 HTTP `429 Too Many Requests`
+- 响应体仍为统一 `Result`
+
+### 7) 本地启动顺序（推荐）
+
+1. MySQL  
+2. RabbitMQ  
+3. Docker Desktop  
+4. Redis  
+5. Spring Boot  
+
+### 8) Redis 本地（Docker）命令
+
+```powershell
+docker run -d --name agent-eval-redis -p 6379:6379 redis:7
+docker ps
+docker exec -it agent-eval-redis redis-cli ping
+```
+
+预期：`PONG`
+
+停止与删除：
+
+```powershell
+docker stop agent-eval-redis
+docker rm agent-eval-redis
+```
+
+### 9) JMeter 运行命令
+
+Smoke：
+
+```powershell
+jmeter -n -t S:\agent-eval-platform\docs\jmeter\agent-eval-platform-smoke.jmx -l S:\agent-eval-platform\docs\jmeter\results\smoke.jtl -e -o S:\agent-eval-platform\docs\jmeter\reports\smoke
+```
+
+Rate limit：
+
+```powershell
+jmeter -n -t S:\agent-eval-platform\docs\jmeter\agent-eval-platform-rate-limit.jmx -l S:\agent-eval-platform\docs\jmeter\results\rate-limit.jtl -e -o S:\agent-eval-platform\docs\jmeter\reports\rate-limit
+```
+
+### 10) 压测安全建议
+
+- 默认低压参数：
+  - smoke：`threads=5`，`ramp-up=5s`，`loop=2`
+  - rate-limit：`threads=20`，`ramp-up=5s`，`loop=5`
+- 压测时建议关闭真实执行链路，避免打爆本机依赖：
+
+```powershell
+mvn spring-boot:run "-Dspring-boot.run.arguments=--agent.execution.enabled=false --outbox.dispatcher.enabled=false --worker.enabled=false"
+```
+
+### 11) 常用命令汇总
+
+编译：
+
+```powershell
+mvn clean package -DskipTests
+```
+
+默认启动：
+
+```powershell
+mvn spring-boot:run
+```
+
+local-process fake success：
+
+```powershell
+$env:AGENT_EXECUTION_COMMAND_TEMPLATE = "{python} S:/agent-eval-platform/docs/scripts/fake_agent_success.py"
+mvn spring-boot:run "-Dspring-boot.run.arguments=--outbox.dispatcher.enabled=true --worker.enabled=true --agent.execution.enabled=true --agent.execution.mode=local-process"
+```
+
+真实 coding-agent（local-process）：
+
+```powershell
+$env:OPENAI_API_KEY="你的key"
+$env:OPENAI_BASE_URL="https://api.deepseek.com"
+$env:AGENT_EXECUTION_PYTHON_PATH="S:/coding_agent/.venv/Scripts/python.exe"
+$env:AGENT_EXECUTION_COMMAND_TEMPLATE="{python} {agentHome}/main.py"
+mvn spring-boot:run "-Dspring-boot.run.arguments=--outbox.dispatcher.enabled=true --worker.enabled=true --agent.execution.enabled=true --agent.execution.mode=local-process --agent.execution.env-allow-list[0]=OPENAI_API_KEY --agent.execution.env-allow-list[1]=OPENAI_BASE_URL"
+```
+
+### 12) 安全边界
+
+- 不提交真实 API Key 到代码仓库。
+- 真实 coding-agent 优先走 local-process，避免 Docker-in-Docker。
+- Docker fake 模式仅用于沙盒能力验证。
+- Redis 限流用于保护关键接口。
+- 真实执行默认关闭（`agent.execution.enabled=false`）。

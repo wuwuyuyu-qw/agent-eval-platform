@@ -1,5 +1,7 @@
 package com.wuyu.agenteval.task.controller;
 
+import com.wuyu.agenteval.common.ratelimit.annotation.RateLimit;
+import com.wuyu.agenteval.common.ratelimit.annotation.RateLimitDimension;
 import com.wuyu.agenteval.common.result.PageVO;
 import com.wuyu.agenteval.common.result.Result;
 import com.wuyu.agenteval.task.dto.CreateTaskDTO;
@@ -34,6 +36,7 @@ public class AgentTaskController {
 
     @Operation(summary = "Create task", description = "Creates task with requestId idempotency under current user.")
     @PostMapping
+    @RateLimit(name = "create-task", limit = 10, windowSeconds = 60, dimension = RateLimitDimension.USER_OR_IP)
     public Result<AgentTaskVO> createTask(@Valid @RequestBody CreateTaskDTO createTaskDTO) {
         return Result.success(agentTaskService.createTask(createTaskDTO));
     }
@@ -46,6 +49,7 @@ public class AgentTaskController {
 
     @Operation(summary = "Task list", description = "Returns paged tasks of current user.")
     @GetMapping
+    @RateLimit(name = "list-task", limit = 120, windowSeconds = 60, dimension = RateLimitDimension.USER)
     public Result<PageVO<AgentTaskVO>> listTasks(
             @RequestParam(defaultValue = "1") @Min(1) Integer pageNo,
             @RequestParam(defaultValue = "10") @Min(1) @Max(100) Integer pageSize,

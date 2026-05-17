@@ -15,6 +15,7 @@ spring:
       port: 6379
       password:
       database: 0
+      timeout: 2000ms
   rabbitmq:
     host: 127.0.0.1
     port: 5672
@@ -32,6 +33,12 @@ app:
       exchange: agent.task.exchange
       queue: agent.task.dispatch.queue
       routing-key: agent.task.created
+  rate-limit:
+    enabled: true
+    fail-open: true
+    key-prefix: agent-eval:rate-limit
+    default-window-seconds: 60
+    default-limit: 60
 
 outbox:
   dispatcher:

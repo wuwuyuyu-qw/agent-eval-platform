@@ -22,6 +22,7 @@ public enum ErrorCode {
     TASK_ACCESS_DENIED(40301, "task access denied"),
     DUPLICATE_REQUEST_HANDLED(40903, "duplicate request has been handled by returning existing task"),
     REPORT_NOT_READY(40910, "task report is not ready"),
+    RATE_LIMIT_EXCEEDED(42900, "too many requests"),
 
     OUTBOX_MESSAGE_CREATE_FAILED(50001, "failed to create outbox message");
 

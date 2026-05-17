@@ -1,5 +1,7 @@
 package com.wuyu.agenteval.report.controller;
 
+import com.wuyu.agenteval.common.ratelimit.annotation.RateLimit;
+import com.wuyu.agenteval.common.ratelimit.annotation.RateLimitDimension;
 import com.wuyu.agenteval.common.result.Result;
 import com.wuyu.agenteval.report.dto.TaskMetricsQueryDTO;
 import com.wuyu.agenteval.report.service.TaskReportService;
@@ -27,12 +29,14 @@ public class TaskReportController {
 
     @Operation(summary = "Task report", description = "Returns current user's task report by task id.")
     @GetMapping("/{taskId}/report")
+    @RateLimit(name = "task-report", limit = 120, windowSeconds = 60, dimension = RateLimitDimension.USER)
     public Result<TaskReportVO> getTaskReport(@PathVariable("taskId") Long taskId) {
         return Result.success(taskReportService.getTaskReport(taskId));
     }
 
     @Operation(summary = "Task metrics summary", description = "Returns current user's task metrics summary.")
     @GetMapping("/metrics/summary")
+    @RateLimit(name = "task-metrics", limit = 60, windowSeconds = 60, dimension = RateLimitDimension.USER)
     public Result<TaskMetricsVO> getTaskMetricsSummary(
             @RequestParam(value = "from", required = false) @DateTimeFormat(pattern = "yyyy-MM-dd HH:mm:ss") LocalDateTime from,
             @RequestParam(value = "to", required = false) @DateTimeFormat(pattern = "yyyy-MM-dd HH:mm:ss") LocalDateTime to) {

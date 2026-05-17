@@ -1,5 +1,7 @@
 package com.wuyu.agenteval.user.controller;
 
+import com.wuyu.agenteval.common.ratelimit.annotation.RateLimit;
+import com.wuyu.agenteval.common.ratelimit.annotation.RateLimitDimension;
 import com.wuyu.agenteval.common.result.Result;
 import com.wuyu.agenteval.user.dto.LoginDTO;
 import com.wuyu.agenteval.user.dto.RegisterDTO;
@@ -27,12 +29,14 @@ public class AuthController {
 
     @Operation(summary = "User register", description = "Registers user and returns JWT login state.")
     @PostMapping("/register")
+    @RateLimit(name = "auth-register", limit = 5, windowSeconds = 60, dimension = RateLimitDimension.IP)
     public Result<LoginVO> register(@Valid @RequestBody RegisterDTO registerDTO) {
         return Result.success(authService.register(registerDTO));
     }
 
     @Operation(summary = "User login", description = "Logs in with username and password, then returns JWT.")
     @PostMapping("/login")
+    @RateLimit(name = "auth-login", limit = 10, windowSeconds = 60, dimension = RateLimitDimension.IP)
     public Result<LoginVO> login(@Valid @RequestBody LoginDTO loginDTO) {
         return Result.success(authService.login(loginDTO));
     }
