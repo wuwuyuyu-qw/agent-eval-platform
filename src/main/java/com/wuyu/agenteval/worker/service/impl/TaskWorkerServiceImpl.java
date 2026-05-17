@@ -2,6 +2,10 @@ package com.wuyu.agenteval.worker.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
+import com.wuyu.agenteval.agent.config.AgentExecutionProperties;
+import com.wuyu.agenteval.agent.dto.AgentExecutionRequest;
+import com.wuyu.agenteval.agent.dto.AgentExecutionResult;
+import com.wuyu.agenteval.agent.service.AgentExecutor;
 import com.wuyu.agenteval.log.enums.TaskLogEventType;
 import com.wuyu.agenteval.log.enums.TaskLogLevel;
 import com.wuyu.agenteval.log.service.TaskLogService;
@@ -15,6 +19,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.StringUtils;
 
 import java.time.LocalDateTime;
 import java.util.List;
@@ -25,11 +30,14 @@ import java.util.List;
 public class TaskWorkerServiceImpl implements TaskWorkerService {
 
     private static final int EXPIRED_SCAN_LIMIT = 100;
+    private static final int MAX_TASK_ERROR_LENGTH = 1000;
 
     private final AgentTaskMapper agentTaskMapper;
     private final TaskStatusMachine taskStatusMachine;
     private final WorkerProperties workerProperties;
     private final TaskLogService taskLogService;
+    private final AgentExecutionProperties agentExecutionProperties;
+    private final AgentExecutor agentExecutor;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -102,6 +110,143 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
     }
 
     @Override
+    public boolean claimTaskWithRetry(Long taskId) {
+        if (taskId == null) {
+            return false;
+        }
+
+        int maxRetryCount = Math.max(1, workerProperties.getClaimRetryCount());
+        long retryIntervalMs = Math.max(1L, workerProperties.getClaimRetryIntervalMs());
+
+        for (int attempt = 1; attempt <= maxRetryCount; attempt++) {
+            try {
+                if (claimTask(taskId)) {
+                    if (attempt > 1) {
+                        log.info("Worker claimed task {} on retry attempt {}/{}", taskId, attempt, maxRetryCount);
+                    }
+                    return true;
+                }
+            } catch (Exception ex) {
+                log.warn("Worker claim task {} failed on attempt {}/{}, continue retry check", taskId, attempt, maxRetryCount, ex);
+            }
+
+            AgentTaskEntity latestTask = agentTaskMapper.selectById(taskId);
+            if (latestTask == null) {
+                log.info("Worker claim retry stop for task {} because task does not exist", taskId);
+                return false;
+            }
+
+            TaskStatus latestStatus;
+            try {
+                latestStatus = TaskStatus.fromValue(latestTask.getStatus());
+            } catch (Exception ex) {
+                log.warn("Worker claim retry stop for task {} because task status is invalid: {}", taskId, latestTask.getStatus());
+                return false;
+            }
+
+            if (latestStatus != TaskStatus.WAITING_DISPATCH && latestStatus != TaskStatus.QUEUED) {
+                log.info("Worker claim retry stop for task {} because status is {}", taskId, latestStatus);
+                return false;
+            }
+
+            if (attempt >= maxRetryCount) {
+                log.info("Worker claim retry exhausted for task {}, final status {}", taskId, latestStatus);
+                return false;
+            }
+
+            log.debug("Worker claim retry for task {}, attempt {}/{}, current status {}, sleep {}ms",
+                    taskId, attempt, maxRetryCount, latestStatus, retryIntervalMs);
+            try {
+                Thread.sleep(retryIntervalMs);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                log.warn("Worker claim retry interrupted for task {}", taskId);
+                return false;
+            }
+        }
+        return false;
+    }
+
+    @Override
+    public void executeClaimedTask(Long taskId) {
+        if (taskId == null) {
+            return;
+        }
+
+        AgentTaskEntity task = agentTaskMapper.selectById(taskId);
+        if (task == null) {
+            log.warn("Skip execute claimed task because task {} does not exist", taskId);
+            return;
+        }
+
+        TaskStatus taskStatus = TaskStatus.fromValue(task.getStatus());
+        if (taskStatus != TaskStatus.RUNNING) {
+            log.info("Skip execute claimed task {}, status={}", taskId, taskStatus);
+            return;
+        }
+
+        String currentWorkerId = workerProperties.getWorkerId();
+        if (!StringUtils.hasText(task.getWorkerId()) || !currentWorkerId.equals(task.getWorkerId())) {
+            log.info("Skip execute claimed task {}, worker mismatch, owner={}, current={}", taskId, task.getWorkerId(), currentWorkerId);
+            return;
+        }
+
+        if (!agentExecutionProperties.isEnabled()) {
+            appendTaskLogSafely(
+                    taskId,
+                    TaskLogLevel.INFO.name(),
+                    TaskLogEventType.AGENT_DISABLED.name(),
+                    "Agent execution is disabled, keeping task in RUNNING",
+                    currentWorkerId
+            );
+            return;
+        }
+
+        if (!"local-process".equalsIgnoreCase(agentExecutionProperties.getMode())) {
+            String message = "Unsupported agent execution mode: " + agentExecutionProperties.getMode();
+            appendTaskLogSafely(
+                    taskId,
+                    TaskLogLevel.ERROR.name(),
+                    TaskLogEventType.AGENT_FAILED.name(),
+                    message,
+                    currentWorkerId
+            );
+            markFailedIfRunning(taskId, currentWorkerId, message);
+            return;
+        }
+
+        AgentExecutionResult result;
+        try {
+            AgentExecutionRequest request = buildExecutionRequest(task, currentWorkerId);
+            result = agentExecutor.execute(request);
+        } catch (Exception ex) {
+            log.error("Execute claimed task failed unexpectedly, taskId={}", taskId, ex);
+            result = AgentExecutionResult.failed(-1, "python agent execution exception: " + ex.getMessage(), 0L);
+        }
+
+        if (result.isTimeout()) {
+            boolean updated = markTimeoutIfRunning(taskId, currentWorkerId, result.getErrorMessage());
+            if (!updated) {
+                log.warn("Mark task {} timeout skipped because running ownership changed", taskId);
+            }
+            return;
+        }
+
+        if (result.isSuccess()) {
+            boolean updated = markSuccessIfRunning(taskId, currentWorkerId);
+            if (!updated) {
+                log.warn("Mark task {} success skipped because running ownership changed", taskId);
+            }
+            return;
+        }
+
+        boolean updated = markFailedIfRunning(taskId, currentWorkerId, result.getErrorMessage());
+        if (!updated) {
+            log.warn("Mark task {} failed skipped because running ownership changed", taskId);
+        }
+    }
+
+    @Override
     @Transactional(rollbackFor = Exception.class)
     public void heartbeatCurrentWorkerTasks() {
         LocalDateTime now = LocalDateTime.now();
@@ -150,11 +295,106 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
     }
 
     @Override
+    @Transactional(rollbackFor = Exception.class)
+    public boolean markSuccessIfRunning(Long taskId, String workerId) {
+        taskStatusMachine.checkTransit(TaskStatus.RUNNING, TaskStatus.SUCCESS);
+        LocalDateTime now = LocalDateTime.now();
+        int updated = agentTaskMapper.update(null, new UpdateWrapper<AgentTaskEntity>()
+                .eq("id", taskId)
+                .eq("status", TaskStatus.RUNNING.name())
+                .eq("worker_id", workerId)
+                .set("status", TaskStatus.SUCCESS.name())
+                .set("finished_at", now)
+                .set("error_message", null)
+                .set("lease_until", null)
+                .set("heartbeat_at", null)
+                .setSql("version = version + 1"));
+        if (updated == 1) {
+            appendTaskLogSafely(
+                    taskId,
+                    TaskLogLevel.INFO.name(),
+                    TaskLogEventType.TASK_SUCCESS.name(),
+                    "Task finished successfully",
+                    workerId
+            );
+        }
+        return updated == 1;
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public boolean markFailedIfRunning(Long taskId, String workerId, String errorMessage) {
+        taskStatusMachine.checkTransit(TaskStatus.RUNNING, TaskStatus.FAILED);
+        LocalDateTime now = LocalDateTime.now();
+        String normalizedError = normalizeTaskError(errorMessage, "Python agent execution failed");
+        int updated = agentTaskMapper.update(null, new UpdateWrapper<AgentTaskEntity>()
+                .eq("id", taskId)
+                .eq("status", TaskStatus.RUNNING.name())
+                .eq("worker_id", workerId)
+                .set("status", TaskStatus.FAILED.name())
+                .set("finished_at", now)
+                .set("error_message", normalizedError)
+                .set("lease_until", null)
+                .set("heartbeat_at", null)
+                .setSql("version = version + 1"));
+        if (updated == 1) {
+            appendTaskLogSafely(
+                    taskId,
+                    TaskLogLevel.ERROR.name(),
+                    TaskLogEventType.TASK_FAILED.name(),
+                    normalizedError,
+                    workerId
+            );
+        }
+        return updated == 1;
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public boolean markTimeoutIfRunning(Long taskId, String workerId, String errorMessage) {
+        taskStatusMachine.checkTransit(TaskStatus.RUNNING, TaskStatus.TIMEOUT);
+        LocalDateTime now = LocalDateTime.now();
+        String normalizedError = normalizeTaskError(errorMessage, "Python agent execution timeout");
+        int updated = agentTaskMapper.update(null, new UpdateWrapper<AgentTaskEntity>()
+                .eq("id", taskId)
+                .eq("status", TaskStatus.RUNNING.name())
+                .eq("worker_id", workerId)
+                .set("status", TaskStatus.TIMEOUT.name())
+                .set("finished_at", now)
+                .set("error_message", normalizedError)
+                .set("lease_until", null)
+                .set("heartbeat_at", null)
+                .setSql("version = version + 1"));
+        if (updated == 1) {
+            appendTaskLogSafely(
+                    taskId,
+                    TaskLogLevel.ERROR.name(),
+                    TaskLogEventType.TASK_TIMEOUT.name(),
+                    normalizedError,
+                    workerId
+            );
+        }
+        return updated == 1;
+    }
+
+    @Override
     public AgentTaskEntity getTaskForWorker(Long taskId) {
         if (taskId == null) {
             return null;
         }
         return agentTaskMapper.selectById(taskId);
+    }
+
+    private AgentExecutionRequest buildExecutionRequest(AgentTaskEntity task, String workerId) {
+        AgentExecutionRequest request = new AgentExecutionRequest();
+        request.setTaskId(task.getId());
+        request.setUserId(task.getUserId());
+        request.setRequestId(task.getRequestId());
+        request.setRepoUrl(task.getRepoUrl());
+        request.setBranchName(task.getBranchName());
+        request.setTaskType(task.getTaskType());
+        request.setWorkerId(workerId);
+        return request;
     }
 
     private boolean markTimeoutIfExpired(Long taskId, LocalDateTime now, String workerId) {
@@ -208,6 +448,13 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
 
     private int normalizeMaxAttemptCount() {
         return Math.max(1, workerProperties.getMaxAttemptCount());
+    }
+
+    private String normalizeTaskError(String errorMessage, String defaultMessage) {
+        String normalized = StringUtils.hasText(errorMessage) ? errorMessage.trim() : defaultMessage;
+        return normalized.length() <= MAX_TASK_ERROR_LENGTH
+                ? normalized
+                : normalized.substring(0, MAX_TASK_ERROR_LENGTH);
     }
 
     private void appendTaskLogSafely(Long taskId, String level, String eventType, String message, String workerId) {

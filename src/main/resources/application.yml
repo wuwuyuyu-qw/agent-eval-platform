@@ -45,8 +45,23 @@ worker:
   lease-seconds: 60
   heartbeat-interval-ms: 10000
   max-attempt-count: 3
+  claim-retry-count: 5
+  claim-retry-interval-ms: 300
   recover-expired-enabled: false
   recover-fixed-delay-ms: 15000
+
+agent:
+  execution:
+    enabled: false
+    mode: local-process
+    python-path: python
+    agent-home: S:/coding_agent
+    working-dir: S:/coding_agent
+    command-template: "{python} -m coding_agent --repo {repoUrl} --branch {branchName} --task-type {taskType}"
+    timeout-seconds: 300
+    max-log-line-length: 2000
+    log-stdout: true
+    log-stderr: true
 
 mybatis-plus:
   configuration:

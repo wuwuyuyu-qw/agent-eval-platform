@@ -30,6 +30,10 @@ public class WorkerProperties {
 
     private long recoverFixedDelayMs = 15000L;
 
+    private int claimRetryCount = 5;
+
+    private long claimRetryIntervalMs = 300L;
+
     @PostConstruct
     public void initWorkerId() {
         if (StringUtils.hasText(workerId)) {

@@ -40,9 +40,10 @@ public class TaskDispatchListener {
                 return;
             }
 
-            boolean claimed = taskWorkerService.claimTask(taskId);
+            boolean claimed = taskWorkerService.claimTaskWithRetry(taskId);
             if (claimed) {
                 log.info("Worker claimed task {}, requestId={}", taskId, message.getRequestId());
+                taskWorkerService.executeClaimedTask(taskId);
             } else {
                 log.info("Worker skip claim for task {}, maybe already handled/cancelled/not queued", taskId);
                 appendTaskLogSafely(

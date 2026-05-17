@@ -228,3 +228,112 @@ curl.exe -N -H "Authorization: Bearer <token>" "http://127.0.0.1:8080/api/tasks/
 - Phase 9: Docker 沙盒执行
 - Phase 10: 评测报告 + 指标统计
 - Phase 11: Redis 限流 + JMeter 压测 + README / 简历沉淀
+## Phase 8 新增内容（Python Coding Agent 对接）
+
+### 1) 只读检查 `S:/coding_agent` 结论
+
+- 发现脚本入口：`main.py`、`eval_runner.py`
+- README 推荐运行方式是脚本方式（例如 `python main.py`）
+- 未发现明确的打包 CLI 入口（未看到 `pyproject.toml` / `setup.py` / `setup.cfg`）
+- 因此 Java 侧采用 `agent.execution.command-template` 可配置命令模板，不在代码中硬编码单一命令
+
+### 2) Agent 执行配置
+
+```yaml
+agent:
+  execution:
+    enabled: false
+    mode: local-process
+    python-path: python
+    agent-home: S:/coding_agent
+    working-dir: S:/coding_agent
+    command-template: "{python} -m coding_agent --repo {repoUrl} --branch {branchName} --task-type {taskType}"
+    timeout-seconds: 300
+    max-log-line-length: 2000
+    log-stdout: true
+    log-stderr: true
+```
+
+说明：
+- `enabled` 默认 `false`，默认不执行本地 Python Agent
+- `command-template` 支持占位符：`{python}`、`{agentHome}`、`{repoUrl}`、`{branchName}`、`{taskType}`、`{taskId}`、`{requestId}`、`{workerId}`
+- 采用 `ProcessBuilder` 参数列表执行，不通过 `cmd.exe` / shell 拼接执行
+
+### 3) Worker 与 Agent 执行链路
+
+- Worker 抢占成功后：`QUEUED -> RUNNING`
+- 若 `agent.execution.enabled=false`：保持 Phase 6 行为（任务停留 RUNNING，等待后续处理）
+- 若 `agent.execution.enabled=true`：
+  - 调用 `AgentExecutor`（当前实现 `LocalProcessAgentExecutor`）
+  - 持续读取 stdout/stderr
+  - stdout 记 `AGENT_STDOUT`，stderr 记 `AGENT_STDERR`
+  - 退出码 `0`：`RUNNING -> SUCCESS`
+  - 退出码非 `0`：`RUNNING -> FAILED`
+  - 超时：强制结束进程，`RUNNING -> TIMEOUT`
+
+### 4) 新增日志事件
+
+- `AGENT_DISABLED`
+- `AGENT_STARTED`
+- `AGENT_STDOUT`
+- `AGENT_STDERR`
+- `AGENT_FINISHED`
+- `AGENT_FAILED`
+- `AGENT_TIMEOUT`
+- `TASK_SUCCESS`
+- `TASK_FAILED`
+
+日志通过 `task_log` 持久化，Phase 7 的 SSE 订阅会实时推送这些 `task-log` 事件。
+
+### 5) Fake 脚本（用于本地链路验证）
+
+新增：
+- `docs/scripts/fake_agent_success.py`
+- `docs/scripts/fake_agent_fail.py`
+- `docs/scripts/fake_agent_timeout.py`
+
+示例启动参数（success）：
+
+```powershell
+mvn spring-boot:run "-Dspring-boot.run.arguments=--outbox.dispatcher.enabled=true --worker.enabled=true --worker.worker-id=local-worker-1 --agent.execution.enabled=true --agent.execution.command-template={python} S:/agent-eval-platform/docs/scripts/fake_agent_success.py"
+```
+
+示例启动参数（fail）：
+
+```powershell
+mvn spring-boot:run "-Dspring-boot.run.arguments=--outbox.dispatcher.enabled=true --worker.enabled=true --worker.worker-id=local-worker-1 --agent.execution.enabled=true --agent.execution.command-template={python} S:/agent-eval-platform/docs/scripts/fake_agent_fail.py"
+```
+
+示例启动参数（timeout）：
+
+```powershell
+mvn spring-boot:run "-Dspring-boot.run.arguments=--outbox.dispatcher.enabled=true --worker.enabled=true --worker.worker-id=local-worker-1 --agent.execution.enabled=true --agent.execution.timeout-seconds=2 --agent.execution.command-template={python} S:/agent-eval-platform/docs/scripts/fake_agent_timeout.py"
+```
+
+### 6) 安全边界（本阶段）
+
+- 当前是本地进程执行，不具备 Docker 沙盒隔离
+- 不建议对不可信仓库直接执行本地命令
+- Phase 9 将引入 Docker 沙盒隔离与资源限制
+- 本阶段默认关闭真实执行（`agent.execution.enabled=false`）
+
+### 7) RabbitMQ ACK 策略（当前）
+
+- 当前 Listener 保持自动 ACK
+- 幂等与并发安全由数据库状态机 + 条件更新保证
+- 若执行过程中 JVM 崩溃，任务可能停在 RUNNING，依赖 Phase 6 租约恢复机制回收
+- 后续可增强为手动 ACK + 死信队列
+
+## Phase 8 小修复：Dispatcher 与 Worker 同时启动竞态
+
+在 `--outbox.dispatcher.enabled=true --worker.enabled=true` 同时启动时，可能出现 Worker 先消费消息、但任务仍处于 `WAITING_DISPATCH` 的短暂窗口。
+
+本次修复：
+- 新增 Worker 抢占重试配置：
+  - `worker.claim-retry-count`（默认 `5`）
+  - `worker.claim-retry-interval-ms`（默认 `300`）
+- Listener 改为调用 `claimTaskWithRetry(taskId)`。
+- 重试仅针对 `WAITING_DISPATCH / QUEUED`，用于吸收短暂时序竞态。
+- 如果状态变为 `RUNNING / SUCCESS / FAILED / TIMEOUT / CANCELLED` 或任务不存在，则立即停止重试。
+- `task_log` 仍只保留最终结果：`WORKER_CLAIMED` 或最终一次 `WORKER_CLAIM_SKIPPED`，避免重试刷屏。
+- 最终一致性与互斥仍依赖数据库条件更新（`where id=? and status=QUEUED`），确保只有一个 Worker 能成功抢占到 `RUNNING`。
