@@ -32,6 +32,8 @@ public class AgentExecutionProperties {
 
     private boolean logStderr = true;
 
+    private boolean semanticResultEnabled = true;
+
     private String taskWorkspaceRoot = "S:/agent-eval-platform/runtime/tasks";
 
     private boolean cleanupWorkspace = false;

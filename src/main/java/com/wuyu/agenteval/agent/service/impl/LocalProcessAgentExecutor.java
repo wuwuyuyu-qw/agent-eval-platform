@@ -5,6 +5,7 @@ import com.wuyu.agenteval.agent.config.AgentExecutionProperties;
 import com.wuyu.agenteval.agent.dto.AgentExecutionRequest;
 import com.wuyu.agenteval.agent.dto.AgentExecutionResult;
 import com.wuyu.agenteval.agent.service.AgentExecutor;
+import com.wuyu.agenteval.agent.support.AgentSemanticResultDetector;
 import com.wuyu.agenteval.agent.support.CommandTemplateRenderer;
 import com.wuyu.agenteval.log.enums.TaskLogEventType;
 import com.wuyu.agenteval.log.enums.TaskLogLevel;
@@ -114,6 +115,8 @@ public class LocalProcessAgentExecutor implements AgentExecutor {
         Process process = null;
         Future<?> stdoutFuture = null;
         Future<?> stderrFuture = null;
+        AgentSemanticResultDetector semanticResultDetector =
+                new AgentSemanticResultDetector(agentExecutionProperties.isSemanticResultEnabled());
         try {
             ProcessBuilder processBuilder = new ProcessBuilder(args);
             configureProcessEnvironment(processBuilder);
@@ -130,7 +133,8 @@ public class LocalProcessAgentExecutor implements AgentExecutor {
                     workerId,
                     TaskLogLevel.INFO.name(),
                     TaskLogEventType.AGENT_STDOUT.name(),
-                    agentExecutionProperties.isLogStdout()
+                    agentExecutionProperties.isLogStdout(),
+                    semanticResultDetector
             ));
             stderrFuture = streamExecutor.submit(() -> consumeStream(
                     runningProcess.getErrorStream(),
@@ -138,7 +142,8 @@ public class LocalProcessAgentExecutor implements AgentExecutor {
                     workerId,
                     TaskLogLevel.WARN.name(),
                     TaskLogEventType.AGENT_STDERR.name(),
-                    agentExecutionProperties.isLogStderr()
+                    agentExecutionProperties.isLogStderr(),
+                    semanticResultDetector
             ));
 
             long timeoutSeconds = Math.max(1L, agentExecutionProperties.getTimeoutSeconds());
@@ -163,6 +168,20 @@ public class LocalProcessAgentExecutor implements AgentExecutor {
             int exitCode = process.exitValue();
             joinStreamReaders(stdoutFuture, stderrFuture);
             if (exitCode == 0) {
+                AgentSemanticResultDetector.SemanticResult semanticResult = semanticResultDetector.snapshot();
+                if (semanticResult.semanticFailureDetected()) {
+                    String semanticReason = normalizeValue(semanticResult.failureReason(), "semantic failure");
+                    String semanticFailureMessage = "Agent semantic result failed: " + semanticReason;
+                    appendTaskLogSafely(
+                            taskId,
+                            TaskLogLevel.ERROR.name(),
+                            TaskLogEventType.AGENT_FAILED.name(),
+                            semanticFailureMessage,
+                            workerId
+                    );
+                    return AgentExecutionResult.failed(exitCode, truncate(semanticFailureMessage), durationMs(start));
+                }
+
                 appendTaskLogSafely(
                         taskId,
                         TaskLogLevel.INFO.name(),
@@ -278,11 +297,13 @@ public class LocalProcessAgentExecutor implements AgentExecutor {
             String workerId,
             String level,
             String eventType,
-            boolean shouldLog
+            boolean shouldLog,
+            AgentSemanticResultDetector semanticResultDetector
     ) {
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, Charset.defaultCharset()))) {
             String line;
             while ((line = reader.readLine()) != null) {
+                semanticResultDetector.onLine(line);
                 if (!shouldLog) {
                     continue;
                 }

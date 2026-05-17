@@ -62,6 +62,7 @@ agent:
     max-log-line-length: 2000
     log-stdout: true
     log-stderr: true
+    semantic-result-enabled: true
     task-workspace-root: S:/agent-eval-platform/runtime/tasks
     cleanup-workspace: false
     env-allow-list: [ ]

@@ -27,7 +27,7 @@
 - Lombok
 - Spring Validation
 
-## 当前阶段（Phase 11）
+## 当前阶段（Phase 11.5）
 
 已完成能力：
 
@@ -636,3 +636,93 @@ mvn spring-boot:run "-Dspring-boot.run.arguments=--outbox.dispatcher.enabled=tru
 ```
 
 说明：当前若因依赖/API Key/Docker 缺失导致子进程退出非 0，平台会记录 `AGENT_STDERR/AGENT_FAILED`，任务转 `FAILED`，主服务不会崩溃；Phase 10 报告仍可生成失败报告。
+
+## Phase 11.5 新增内容（Agent 业务结果语义识别）
+
+### 1) 为什么需要语义识别
+
+- 进程退出码成功（`exitCode=0`）不等于 Agent 业务成功。
+- 真实 coding-agent 可能在 stdout 中给出 `circuit_break` / `测试是否通过: False`，但进程仍正常退出。
+- 因此需要在 Java 执行器内增加“输出语义判定”层，避免把业务失败误标为 `SUCCESS`。
+
+### 2) 识别规则与优先级
+
+- timeout 最高优先级：仍返回 `TIMEOUT`。
+- `exitCode != 0`：仍返回 `FAILED`。
+- `exitCode == 0` 且检测到失败语义：返回 `FAILED`。
+- `exitCode == 0` 且检测到成功语义：返回 `SUCCESS`。
+- `exitCode == 0` 且无语义信号：保持旧行为 `SUCCESS`。
+
+失败信号（示例）：
+- `circuit_break` / `circuit break` / `触发熔断`
+- `最终状态: circuit_break`
+- `测试是否通过: False`
+- `passed=false`
+
+成功信号（示例）：
+- `最终状态: success`
+- `测试是否通过: True`
+- `passed=true`
+
+若同时出现成功与失败信号，以失败信号为准。
+
+### 3) 配置项
+
+```yaml
+agent:
+  execution:
+    semantic-result-enabled: true
+```
+
+- 默认 `true`。
+- 设为 `false` 时回退到旧逻辑（仅依赖 timeout/exitCode）。
+
+### 4) 行为影响
+
+- `LocalProcessAgentExecutor` 与 `DockerAgentExecutor` 都已接入语义识别。
+- 语义失败时会追加 `AGENT_FAILED` 日志，消息格式：
+  - `Agent semantic result failed: <reason>`
+- Worker 仍复用原有 `AgentExecutionResult` 判定终态，Phase 10 报告统计链路不变。
+
+### 5) 测试建议（Phase 11.5）
+
+测试 A：local-process fake success 回归
+
+```powershell
+$env:AGENT_EXECUTION_COMMAND_TEMPLATE = "{python} S:/agent-eval-platform/docs/scripts/fake_agent_success.py"
+mvn spring-boot:run "-Dspring-boot.run.arguments=--outbox.dispatcher.enabled=true --worker.enabled=true --worker.worker-id=local-worker-1 --agent.execution.enabled=true --agent.execution.mode=local-process"
+```
+
+测试 B：local-process fake fail 回归
+
+```powershell
+$env:AGENT_EXECUTION_COMMAND_TEMPLATE = "{python} S:/agent-eval-platform/docs/scripts/fake_agent_fail.py"
+mvn spring-boot:run "-Dspring-boot.run.arguments=--outbox.dispatcher.enabled=true --worker.enabled=true --worker.worker-id=local-worker-1 --agent.execution.enabled=true --agent.execution.mode=local-process"
+```
+
+测试 C：local-process fake timeout 回归
+
+```powershell
+$env:AGENT_EXECUTION_COMMAND_TEMPLATE = "{python} S:/agent-eval-platform/docs/scripts/fake_agent_timeout.py"
+mvn spring-boot:run "-Dspring-boot.run.arguments=--outbox.dispatcher.enabled=true --worker.enabled=true --worker.worker-id=local-worker-1 --agent.execution.enabled=true --agent.execution.mode=local-process --agent.execution.timeout-seconds=2"
+```
+
+测试 D：真实 coding-agent 语义失败识别
+
+```powershell
+$env:OPENAI_API_KEY="你的key"
+$env:OPENAI_BASE_URL="https://api.deepseek.com"
+$env:AGENT_EXECUTION_PYTHON_PATH="S:/coding_agent/.venv/Scripts/python.exe"
+$env:AGENT_EXECUTION_COMMAND_TEMPLATE="{python} {agentHome}/main.py"
+mvn spring-boot:run "-Dspring-boot.run.arguments=--outbox.dispatcher.enabled=true --worker.enabled=true --worker.worker-id=local-worker-1 --agent.execution.enabled=true --agent.execution.mode=local-process --agent.execution.env-allow-list[0]=OPENAI_API_KEY --agent.execution.env-allow-list[1]=OPENAI_BASE_URL"
+```
+
+若日志出现 `circuit_break` / `测试是否通过: False`，预期任务终态为 `FAILED`，并能在 `task_log` 中看到 `AGENT_FAILED` 与 `TASK_FAILED`。
+
+测试 E：关闭语义识别开关
+
+```powershell
+mvn spring-boot:run "-Dspring-boot.run.arguments=--outbox.dispatcher.enabled=true --worker.enabled=true --worker.worker-id=local-worker-1 --agent.execution.enabled=true --agent.execution.mode=local-process --agent.execution.semantic-result-enabled=false"
+```
+
+此时恢复旧行为：`exitCode=0` 仍按 `SUCCESS` 处理。
