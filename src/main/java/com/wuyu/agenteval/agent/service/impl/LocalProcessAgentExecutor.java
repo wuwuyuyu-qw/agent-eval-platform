@@ -10,6 +10,7 @@ import com.wuyu.agenteval.log.enums.TaskLogLevel;
 import com.wuyu.agenteval.log.service.TaskLogService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -31,6 +32,7 @@ import java.util.concurrent.TimeUnit;
 @Slf4j
 @Service
 @RequiredArgsConstructor
+@ConditionalOnProperty(prefix = "agent.execution", name = "mode", havingValue = "local-process", matchIfMissing = true)
 public class LocalProcessAgentExecutor implements AgentExecutor {
 
     private static final long STREAM_JOIN_TIMEOUT_SECONDS = 5L;

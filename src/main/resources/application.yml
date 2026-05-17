@@ -62,6 +62,22 @@ agent:
     max-log-line-length: 2000
     log-stdout: true
     log-stderr: true
+  docker:
+    docker-path: docker
+    image: python:3.11-slim
+    host-workspace-root: S:/agent-eval-platform/runtime/tasks
+    container-workspace: /workspace
+    container-task-dir: /task
+    container-agent-home: /agent
+    mount-agent-home: true
+    network: none
+    memory: 512m
+    cpus: 1.0
+    pids-limit: 256
+    remove-container: true
+    cleanup-workspace: true
+    container-name-prefix: agent-eval-task-
+    command-template: "{python} /workspace/docs/scripts/fake_agent_success.py"
 
 mybatis-plus:
   configuration:

@@ -337,3 +337,150 @@ mvn spring-boot:run "-Dspring-boot.run.arguments=--outbox.dispatcher.enabled=tru
 - 如果状态变为 `RUNNING / SUCCESS / FAILED / TIMEOUT / CANCELLED` 或任务不存在，则立即停止重试。
 - `task_log` 仍只保留最终结果：`WORKER_CLAIMED` 或最终一次 `WORKER_CLAIM_SKIPPED`，避免重试刷屏。
 - 最终一致性与互斥仍依赖数据库条件更新（`where id=? and status=QUEUED`），确保只有一个 Worker 能成功抢占到 `RUNNING`。
+
+## Phase 9 新增内容（Docker 沙盒执行）
+
+### 1) Phase 9 做了什么
+
+- 保留 `local-process` 执行模式（Phase 8 不受影响）。
+- 新增 `docker` 执行模式：`DockerAgentExecutor`。
+- Worker 抢占成功后，`agent.execution.mode=docker` 时通过 `docker run` 执行 Agent 命令。
+- 容器 stdout/stderr 继续写入 `task_log`（`AGENT_STDOUT` / `AGENT_STDERR`），并可通过 SSE 实时推送。
+- 按容器退出结果更新任务终态：
+  - `exitCode=0` -> `SUCCESS`
+  - `exitCode!=0` -> `FAILED`
+  - 超时 -> `TIMEOUT`
+- 支持基础资源限制：`memory` / `cpus` / `pids-limit`。
+- 支持任务级 workspace（`host-workspace-root/task-{taskId}`）。
+- 执行结束可清理任务 workspace（`cleanup-workspace=true`）。
+
+### 2) 执行器装配方式
+
+- `LocalProcessAgentExecutor`：
+  - `@ConditionalOnProperty(prefix="agent.execution", name="mode", havingValue="local-process", matchIfMissing=true)`
+- `DockerAgentExecutor`：
+  - `@ConditionalOnProperty(prefix="agent.execution", name="mode", havingValue="docker")`
+
+这样可以避免 `AgentExecutor` 多 Bean 冲突。
+
+### 3) 新增配置项
+
+```yaml
+agent:
+  execution:
+    enabled: false
+    mode: local-process
+  docker:
+    docker-path: docker
+    image: python:3.11-slim
+    host-workspace-root: S:/agent-eval-platform/runtime/tasks
+    container-workspace: /workspace
+    container-task-dir: /task
+    container-agent-home: /agent
+    mount-agent-home: true
+    network: none
+    memory: 512m
+    cpus: 1.0
+    pids-limit: 256
+    remove-container: true
+    cleanup-workspace: true
+    container-name-prefix: agent-eval-task-
+    command-template: "{python} /workspace/docs/scripts/fake_agent_success.py"
+```
+
+说明：
+- `agent.execution.enabled` 默认仍为 `false`。
+- Docker 只有 `enabled=true` 且 `mode=docker` 才会实际执行。
+- `agent.execution.command-template` 仍给 local-process 使用。
+- `agent.docker.command-template` 给 docker 模式使用。
+
+### 4) docker run 参数构造（参数列表，不走 shell）
+
+核心参数形态：
+
+```text
+docker run [--rm]
+  --name <prefix-taskId-rand>
+  --network <network>
+  --memory <memory>
+  --cpus <cpus>
+  --pids-limit <pids-limit>
+  -v <host-project>:/workspace:ro
+  -v <host-task-workspace>:/task
+  -v <agent-home>:/agent:ro  (mount-agent-home=true 时)
+  -w /task
+  -e TASK_ID=...
+  -e REQUEST_ID=...
+  -e REPO_URL=...
+  -e BRANCH_NAME=...
+  -e TASK_TYPE=...
+  -e WORKER_ID=...
+  <image>
+  <rendered command-template args>
+```
+
+### 5) workspace 创建与清理
+
+- 执行前创建：`<host-workspace-root>/task-{taskId}`。
+- 写入 `task.json` 元数据（taskId/requestId/repoUrl/branchName/taskType/workerId 等）。
+- 执行后根据 `cleanup-workspace` 决定是否递归清理。
+
+### 6) Docker 可用性检查与异常处理
+
+- 仅在 `enabled=true` 且 `mode=docker` 且实际执行任务时检查 Docker（`docker version`）。
+- 不在应用启动时强制检查，避免未安装 Docker 时启动失败。
+- Docker 不可用/daemon 未启动/命令失败时：
+  - 写 `AGENT_FAILED`
+  - 返回 failed result
+  - Worker 按现有逻辑将任务置 `FAILED`
+
+### 7) Windows 使用注意事项
+
+- 需要 Docker Desktop 已启动。
+- 需要 `docker` 命令在 PowerShell 可用。
+- 首次可能需要提前拉取镜像：`python:3.11-slim`。
+- 若挂载路径有问题，请检查 Docker Desktop 文件共享配置（或改用可用绝对路径）。
+
+### 8) 安全边界
+
+- Docker 比 local-process 隔离更强，但不是绝对安全沙盒。
+- 默认 `network=none`，降低网络风险。
+- Java 项目目录与 `S:/coding_agent` 目录按只读挂载。
+- 任务 workspace 单独读写挂载。
+- 后续可增强：seccomp、cap-drop、只读 rootfs、非 root 用户、磁盘配额等。
+
+### 9) Phase 9 测试命令
+
+前置：
+
+```powershell
+docker version
+docker run --rm python:3.11-slim python --version
+```
+
+测试 A（Docker fake success）：
+
+```powershell
+$env:AGENT_DOCKER_COMMAND_TEMPLATE = "{python} /workspace/docs/scripts/fake_agent_success.py"
+mvn spring-boot:run "-Dspring-boot.run.arguments=--outbox.dispatcher.enabled=true --worker.enabled=true --worker.worker-id=local-worker-1 --agent.execution.enabled=true --agent.execution.mode=docker --agent.docker.network=none"
+```
+
+测试 B（Docker fake fail）：
+
+```powershell
+$env:AGENT_DOCKER_COMMAND_TEMPLATE = "{python} /workspace/docs/scripts/fake_agent_fail.py"
+mvn spring-boot:run "-Dspring-boot.run.arguments=--outbox.dispatcher.enabled=true --worker.enabled=true --worker.worker-id=local-worker-1 --agent.execution.enabled=true --agent.execution.mode=docker --agent.docker.network=none"
+```
+
+测试 C（Docker fake timeout）：
+
+```powershell
+$env:AGENT_DOCKER_COMMAND_TEMPLATE = "{python} /workspace/docs/scripts/fake_agent_timeout.py"
+mvn spring-boot:run "-Dspring-boot.run.arguments=--outbox.dispatcher.enabled=true --worker.enabled=true --worker.worker-id=local-worker-1 --agent.execution.enabled=true --agent.execution.mode=docker --agent.execution.timeout-seconds=2 --agent.docker.network=none"
+```
+
+SSE 实时日志：
+
+```powershell
+curl.exe -N -H "Authorization: Bearer <token>" "http://127.0.0.1:8080/api/tasks/<taskId>/logs/stream"
+```

@@ -23,6 +23,7 @@ import org.springframework.util.StringUtils;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Locale;
 
 @Slf4j
 @Service
@@ -202,7 +203,8 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
             return;
         }
 
-        if (!"local-process".equalsIgnoreCase(agentExecutionProperties.getMode())) {
+        String mode = normalizeExecutionMode(agentExecutionProperties.getMode());
+        if (!"local-process".equals(mode) && !"docker".equals(mode)) {
             String message = "Unsupported agent execution mode: " + agentExecutionProperties.getMode();
             appendTaskLogSafely(
                     taskId,
@@ -455,6 +457,10 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
         return normalized.length() <= MAX_TASK_ERROR_LENGTH
                 ? normalized
                 : normalized.substring(0, MAX_TASK_ERROR_LENGTH);
+    }
+
+    private String normalizeExecutionMode(String mode) {
+        return StringUtils.hasText(mode) ? mode.trim().toLowerCase(Locale.ROOT) : "local-process";
     }
 
     private void appendTaskLogSafely(Long taskId, String level, String eventType, String message, String workerId) {
