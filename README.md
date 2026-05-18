@@ -262,3 +262,11 @@ Recommended scripts:
 
 Reference:
 - [Reliability Test Guide](S:/agent-eval-platform/docs/reliability-tests.md)
+
+## 19. Security And Environment Notes
+
+- Do not commit `.env`; keep it local only.
+- `.env.example` is only a template for required variables.
+- `123456` in scripts/docs is only for local demo test account examples.
+- In real environments you must change `MYSQL_PASSWORD` and `JWT_SECRET`.
+- `S:/coding_agent` is a Windows local example path and can be overridden by env vars.

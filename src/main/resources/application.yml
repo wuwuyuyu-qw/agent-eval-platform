@@ -6,8 +6,8 @@ spring:
     name: agent-eval-platform
   datasource:
     url: jdbc:mysql://127.0.0.1:3306/agent_eval_platform?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai
-    username: root
-    password: 123456
+    username: ${MYSQL_USERNAME:root}
+    password: ${MYSQL_PASSWORD:change-me}
     driver-class-name: com.mysql.cj.jdbc.Driver
   data:
     redis:
@@ -19,8 +19,8 @@ spring:
   rabbitmq:
     host: 127.0.0.1
     port: 5672
-    username: guest
-    password: guest
+    username: ${RABBITMQ_USERNAME:guest}
+    password: ${RABBITMQ_PASSWORD:guest}
     virtual-host: /
     publisher-confirm-type: correlated
     publisher-returns: true
@@ -70,7 +70,7 @@ agent:
     log-stdout: true
     log-stderr: true
     semantic-result-enabled: true
-    task-workspace-root: S:/agent-eval-platform/runtime/tasks
+    task-workspace-root: ${AGENT_TASK_WORKSPACE_ROOT:runtime/tasks}
     cleanup-workspace: false
     env-allow-list: [ ]
   docker:
@@ -106,7 +106,7 @@ knife4j:
     language: zh_cn
 
 jwt:
-  secret: change-this-secret-in-production
+  secret: ${JWT_SECRET:change-this-secret-in-production-please-use-32-bytes-minimum}
   expire-seconds: 7200
 
 logging:

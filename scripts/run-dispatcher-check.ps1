@@ -10,7 +10,7 @@
     [string]$DbHost = "127.0.0.1",
     [int]$DbPort = 3306,
     [string]$DbUser = "root",
-    [string]$DbPassword = "123456",
+    [string]$DbPassword = $(if ($env:MYSQL_PASSWORD) { $env:MYSQL_PASSWORD } else { "change-me" }),
     [string]$DbName = "agent_eval_platform"
 )
 
