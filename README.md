@@ -237,3 +237,28 @@ jmeter -n -t S:\agent-eval-platform\docs\jmeter\agent-eval-platform-rate-limit.j
 - 最终验收清单：[docs/testing-checklist.md](S:/agent-eval-platform/docs/testing-checklist.md)  
 - 面试速记：[docs/interview-cheatsheet.md](S:/agent-eval-platform/docs/interview-cheatsheet.md)  
 - 简历沉淀：[docs/resume/project-description.md](S:/agent-eval-platform/docs/resume/project-description.md)  
+
+## 18. Reliability & High-Concurrency Acceptance (Phase 14)
+
+Use safe/fake profiles for reliability verification to avoid consuming real LLM API keys.
+
+Recommended scripts:
+
+- `scripts/run-idempotency-concurrency-check.ps1`  
+  Validates same `requestId` under concurrent submits only creates one task row.
+- `scripts/run-outbox-check.ps1`  
+  Validates `agent_task` and `outbox_message` consistency on create.
+- `scripts/run-dispatcher-check.ps1`  
+  Validates `outbox_message: PENDING -> SENT` and `agent_task: WAITING_DISPATCH -> QUEUED`.
+- `scripts/run-worker-claim-check.ps1`  
+  Validates worker claim chain and `WORKER_CLAIMED` evidence.
+- `scripts/run-lease-recovery-check.ps1`  
+  Validates expired lease recovery (`RUNNING -> QUEUED/TIMEOUT`).
+- `scripts/run-rate-limit-check.ps1`  
+  Validates Redis rate-limit behavior (`HTTP 429`).
+- JMeter:
+  - `docs/jmeter/agent-eval-platform-smoke.jmx`
+  - `docs/jmeter/agent-eval-platform-rate-limit.jmx`
+
+Reference:
+- [Reliability Test Guide](S:/agent-eval-platform/docs/reliability-tests.md)
