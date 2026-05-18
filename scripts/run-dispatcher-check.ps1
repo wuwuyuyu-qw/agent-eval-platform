@@ -6,7 +6,7 @@
     [string]$RepoUrl = "https://github.com/example/demo",
     [string]$BranchName = "main",
     [string]$TaskType = "JAVA_MAVEN_TEST",
-    [string]$MySqlExe = "mysql",
+    [string]$MySqlExe = "C:\Program Files\MySQL\MySQL Server 8.0\bin\mysql.exe",
     [string]$DbHost = "127.0.0.1",
     [int]$DbPort = 3306,
     [string]$DbUser = "root",
@@ -29,6 +29,21 @@ function Get-AccessToken {
     return $token
 }
 
+function Resolve-MySqlExecutable {
+    param([string]$PreferredExe)
+
+    if ($PreferredExe -and (Test-Path -LiteralPath $PreferredExe -PathType Leaf)) {
+        return (Resolve-Path -LiteralPath $PreferredExe).Path
+    }
+
+    $mysqlCmd = Get-Command mysql -ErrorAction SilentlyContinue
+    if ($mysqlCmd) {
+        return $mysqlCmd.Source
+    }
+
+    return $null
+}
+
 function Invoke-MySqlQuery {
     param(
         [string]$Sql,
@@ -40,6 +55,11 @@ function Invoke-MySqlQuery {
         [string]$DbName
     )
 
+    $mysqlExe = Resolve-MySqlExecutable -PreferredExe $Exe
+    if (-not $mysqlExe) {
+        throw "mysql command not found"
+    }
+
     $oldPwd = $env:MYSQL_PWD
     $rawOutput = @()
     $exitCode = 0
@@ -47,7 +67,7 @@ function Invoke-MySqlQuery {
     try {
         $env:MYSQL_PWD = $DbPassword
         $rawOutput = @(
-            & $Exe -h $DbHost -P $DbPort -u $DbUser --batch --raw --skip-column-names -D $DbName -e $Sql 2>&1
+            & $mysqlExe -h $DbHost -P $DbPort -u $DbUser --batch --raw --skip-column-names -D $DbName -e $Sql 2>&1
         )
         $exitCode = $LASTEXITCODE
     } finally {
@@ -110,7 +130,7 @@ Write-Host "Created taskId=$taskId requestId=$requestId"
 Write-Host "Waiting $WaitSeconds seconds for dispatcher..."
 Start-Sleep -Seconds $WaitSeconds
 
-$mysqlCommand = Get-Command $MySqlExe -ErrorAction SilentlyContinue
+$mysqlCommand = Resolve-MySqlExecutable -PreferredExe $MySqlExe
 if (-not $mysqlCommand) {
     Write-Host "[WARN] mysql command not found"
     Write-Host "Manual SQL #1: SELECT id,status FROM agent_task WHERE id=$taskId;"
