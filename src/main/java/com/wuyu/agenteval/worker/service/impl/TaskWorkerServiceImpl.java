@@ -3,16 +3,20 @@ package com.wuyu.agenteval.worker.service.impl;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.wuyu.agenteval.agent.config.AgentExecutionProperties;
-import com.wuyu.agenteval.agent.dto.AgentExecutionRequest;
-import com.wuyu.agenteval.agent.dto.AgentExecutionResult;
-import com.wuyu.agenteval.agent.service.AgentExecutor;
+import com.wuyu.agenteval.agent.runner.AgentRunRequest;
+import com.wuyu.agenteval.agent.runner.AgentRunResult;
+import com.wuyu.agenteval.agent.runner.AgentRunner;
+import com.wuyu.agenteval.agent.runner.AgentRunnerFactory;
+import com.wuyu.agenteval.agent.runner.AgentType;
 import com.wuyu.agenteval.log.enums.TaskLogEventType;
 import com.wuyu.agenteval.log.enums.TaskLogLevel;
 import com.wuyu.agenteval.log.service.TaskLogService;
 import com.wuyu.agenteval.report.service.TaskReportService;
 import com.wuyu.agenteval.task.entity.AgentTaskEntity;
+import com.wuyu.agenteval.task.enums.TaskEvent;
 import com.wuyu.agenteval.task.enums.TaskStatus;
 import com.wuyu.agenteval.task.mapper.AgentTaskMapper;
+import com.wuyu.agenteval.task.service.TaskEventLogService;
 import com.wuyu.agenteval.task.service.TaskStatusMachine;
 import com.wuyu.agenteval.worker.config.WorkerProperties;
 import com.wuyu.agenteval.worker.service.TaskWorkerService;
@@ -24,7 +28,6 @@ import org.springframework.util.StringUtils;
 
 import java.time.LocalDateTime;
 import java.util.List;
-import java.util.Locale;
 
 @Slf4j
 @Service
@@ -40,7 +43,8 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
     private final TaskLogService taskLogService;
     private final TaskReportService taskReportService;
     private final AgentExecutionProperties agentExecutionProperties;
-    private final AgentExecutor agentExecutor;
+    private final AgentRunnerFactory agentRunnerFactory;
+    private final TaskEventLogService taskEventLogService;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -60,29 +64,32 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
         }
 
         int currentAttempt = taskEntity.getAttemptCount() == null ? 0 : taskEntity.getAttemptCount();
-        int maxAttempt = normalizeMaxAttemptCount();
+        int maxAttempt = normalizeMaxAttemptCount(taskEntity);
         LocalDateTime now = LocalDateTime.now();
         if (currentAttempt >= maxAttempt) {
-            taskStatusMachine.checkTransit(TaskStatus.QUEUED, TaskStatus.TIMEOUT);
-            int timeoutUpdated = agentTaskMapper.update(null, new UpdateWrapper<AgentTaskEntity>()
+            taskStatusMachine.checkTransit(TaskStatus.QUEUED, TaskStatus.DEAD);
+            int deadUpdated = agentTaskMapper.update(null, new UpdateWrapper<AgentTaskEntity>()
                     .eq("id", taskId)
                     .eq("status", TaskStatus.QUEUED.name())
-                    .set("status", TaskStatus.TIMEOUT.name())
+                    .set("status", TaskStatus.DEAD.name())
                     .set("finished_at", now)
                     .set("error_message", "max attempt reached before claim")
+                    .set("last_error", "max attempt reached before claim")
                     .set("worker_id", null)
                     .set("lease_until", null)
                     .set("heartbeat_at", null)
                     .setSql("version = version + 1"));
-            if (timeoutUpdated == 1) {
-                log.warn("Task {} moved to TIMEOUT before claim because attempt_count >= max_attempt_count", taskId);
+            if (deadUpdated == 1) {
+                log.warn("Task {} moved to DEAD before claim because attempt_count >= max_attempt_count", taskId);
                 appendTaskLogSafely(
                         taskId,
                         TaskLogLevel.ERROR.name(),
                         TaskLogEventType.TASK_TIMEOUT.name(),
-                        "Task timeout because max attempt reached before claim",
+                        "Task dead because max attempt reached before claim",
                         null
                 );
+                recordTaskEventSafely(taskId, taskEntity.getUserId(), TaskEvent.MARK_DEAD,
+                        TaskStatus.QUEUED, TaskStatus.DEAD, null, "max attempt reached before claim");
             }
             return false;
         }
@@ -97,6 +104,7 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
                 .set("worker_id", workerProperties.getWorkerId())
                 .set("lease_until", leaseUntil)
                 .set("heartbeat_at", now)
+                .set("last_error", null)
                 .setSql("started_at = IFNULL(started_at, NOW())")
                 .setSql("attempt_count = attempt_count + 1")
                 .setSql("version = version + 1"));
@@ -108,6 +116,9 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
                     "Task claimed by worker " + workerProperties.getWorkerId(),
                     workerProperties.getWorkerId()
             );
+            recordTaskEventSafely(taskId, taskEntity.getUserId(), TaskEvent.CLAIM,
+                    TaskStatus.QUEUED, TaskStatus.RUNNING, workerProperties.getWorkerId(),
+                    "Task claimed by worker " + workerProperties.getWorkerId());
         }
         return updated == 1;
     }
@@ -205,28 +216,17 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
             return;
         }
 
-        String mode = normalizeExecutionMode(agentExecutionProperties.getMode());
-        if (!"local-process".equals(mode) && !"docker".equals(mode)) {
-            String message = "Unsupported agent execution mode: " + agentExecutionProperties.getMode();
-            appendTaskLogSafely(
-                    taskId,
-                    TaskLogLevel.ERROR.name(),
-                    TaskLogEventType.AGENT_FAILED.name(),
-                    message,
-                    currentWorkerId
-            );
-            markFailedIfRunning(taskId, currentWorkerId, message);
-            return;
-        }
-
-        AgentExecutionResult result;
+        AgentRunResult result;
         try {
-            AgentExecutionRequest request = buildExecutionRequest(task, currentWorkerId);
-            result = agentExecutor.execute(request);
+            AgentRunRequest request = buildRunRequest(task, currentWorkerId);
+            AgentRunner runner = agentRunnerFactory.getRunner(request.getAgentType());
+            result = runner.run(request);
         } catch (Exception ex) {
             log.error("Execute claimed task failed unexpectedly, taskId={}", taskId, ex);
-            result = AgentExecutionResult.failed(-1, "python agent execution exception: " + ex.getMessage(), 0L);
+            result = AgentRunResult.failed(-1, "RUNNER_EXCEPTION", "agent execution exception: " + ex.getMessage(), 0L);
         }
+
+        appendRunnerOutputSafely(taskId, currentWorkerId, result);
 
         if (result.isTimeout()) {
             boolean updated = markTimeoutIfRunning(taskId, currentWorkerId, result.getErrorMessage());
@@ -282,15 +282,15 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
         }
 
         int recovered = 0;
-        int maxAttempt = normalizeMaxAttemptCount();
         for (AgentTaskEntity task : expiredTasks) {
             int attemptCount = task.getAttemptCount() == null ? 0 : task.getAttemptCount();
+            int maxAttempt = normalizeMaxAttemptCount(task);
             if (attemptCount >= maxAttempt) {
-                if (markTimeoutIfExpired(task.getId(), now, task.getWorkerId())) {
+                if (markDeadIfExpired(task.getId(), task.getUserId(), now, task.getWorkerId())) {
                     recovered++;
                 }
             } else {
-                if (requeueIfExpired(task.getId(), now, task.getWorkerId())) {
+                if (retryIfExpired(task.getId(), task.getUserId(), now, task.getWorkerId())) {
                     recovered++;
                 }
             }
@@ -301,15 +301,16 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public boolean markSuccessIfRunning(Long taskId, String workerId) {
-        taskStatusMachine.checkTransit(TaskStatus.RUNNING, TaskStatus.SUCCESS);
+        taskStatusMachine.checkTransit(TaskStatus.RUNNING, TaskStatus.SUCCEEDED);
         LocalDateTime now = LocalDateTime.now();
         int updated = agentTaskMapper.update(null, new UpdateWrapper<AgentTaskEntity>()
                 .eq("id", taskId)
                 .eq("status", TaskStatus.RUNNING.name())
                 .eq("worker_id", workerId)
-                .set("status", TaskStatus.SUCCESS.name())
+                .set("status", TaskStatus.SUCCEEDED.name())
                 .set("finished_at", now)
                 .set("error_message", null)
+                .set("last_error", null)
                 .set("lease_until", null)
                 .set("heartbeat_at", null)
                 .setSql("version = version + 1"));
@@ -321,6 +322,9 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
                     "Task finished successfully",
                     workerId
             );
+            AgentTaskEntity task = agentTaskMapper.selectById(taskId);
+            recordTaskEventSafely(taskId, task == null ? null : task.getUserId(), TaskEvent.SUCCEED,
+                    TaskStatus.RUNNING, TaskStatus.SUCCEEDED, workerId, "Task finished successfully");
             generateTaskReportSafely(taskId);
         }
         return updated == 1;
@@ -339,6 +343,7 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
                 .set("status", TaskStatus.FAILED.name())
                 .set("finished_at", now)
                 .set("error_message", normalizedError)
+                .set("last_error", normalizedError)
                 .set("lease_until", null)
                 .set("heartbeat_at", null)
                 .setSql("version = version + 1"));
@@ -350,6 +355,9 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
                     normalizedError,
                     workerId
             );
+            AgentTaskEntity task = agentTaskMapper.selectById(taskId);
+            recordTaskEventSafely(taskId, task == null ? null : task.getUserId(), TaskEvent.FAIL,
+                    TaskStatus.RUNNING, TaskStatus.FAILED, workerId, normalizedError);
             generateTaskReportSafely(taskId);
         }
         return updated == 1;
@@ -368,6 +376,7 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
                 .set("status", TaskStatus.TIMEOUT.name())
                 .set("finished_at", now)
                 .set("error_message", normalizedError)
+                .set("last_error", normalizedError)
                 .set("lease_until", null)
                 .set("heartbeat_at", null)
                 .setSql("version = version + 1"));
@@ -379,6 +388,9 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
                     normalizedError,
                     workerId
             );
+            AgentTaskEntity task = agentTaskMapper.selectById(taskId);
+            recordTaskEventSafely(taskId, task == null ? null : task.getUserId(), TaskEvent.TIMEOUT,
+                    TaskStatus.RUNNING, TaskStatus.TIMEOUT, workerId, normalizedError);
             generateTaskReportSafely(taskId);
         }
         return updated == 1;
@@ -392,8 +404,8 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
         return agentTaskMapper.selectById(taskId);
     }
 
-    private AgentExecutionRequest buildExecutionRequest(AgentTaskEntity task, String workerId) {
-        AgentExecutionRequest request = new AgentExecutionRequest();
+    private AgentRunRequest buildRunRequest(AgentTaskEntity task, String workerId) {
+        AgentRunRequest request = new AgentRunRequest();
         request.setTaskId(task.getId());
         request.setUserId(task.getUserId());
         request.setRequestId(task.getRequestId());
@@ -401,18 +413,20 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
         request.setBranchName(task.getBranchName());
         request.setTaskType(task.getTaskType());
         request.setWorkerId(workerId);
+        request.setAgentType(AgentType.fromMode(agentExecutionProperties.getMode()));
         return request;
     }
 
-    private boolean markTimeoutIfExpired(Long taskId, LocalDateTime now, String workerId) {
-        taskStatusMachine.checkTransit(TaskStatus.RUNNING, TaskStatus.TIMEOUT);
+    private boolean markDeadIfExpired(Long taskId, Long userId, LocalDateTime now, String workerId) {
+        taskStatusMachine.checkTransit(TaskStatus.RUNNING, TaskStatus.DEAD);
         int updated = agentTaskMapper.update(null, new UpdateWrapper<AgentTaskEntity>()
                 .eq("id", taskId)
                 .eq("status", TaskStatus.RUNNING.name())
                 .lt("lease_until", now)
-                .set("status", TaskStatus.TIMEOUT.name())
+                .set("status", TaskStatus.DEAD.name())
                 .set("finished_at", now)
                 .set("error_message", "worker lease expired and max attempts reached")
+                .set("last_error", "worker lease expired and max attempts reached")
                 .set("worker_id", null)
                 .set("lease_until", null)
                 .set("heartbeat_at", null)
@@ -425,23 +439,41 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
                     "Worker lease expired and max attempts reached",
                     workerId
             );
+            recordTaskEventSafely(taskId, userId, TaskEvent.MARK_DEAD,
+                    TaskStatus.RUNNING, TaskStatus.DEAD, workerId,
+                    "Worker lease expired and max attempts reached");
+            generateTaskReportSafely(taskId);
         }
         return updated == 1;
     }
 
-    private boolean requeueIfExpired(Long taskId, LocalDateTime now, String workerId) {
-        taskStatusMachine.checkTransit(TaskStatus.RUNNING, TaskStatus.QUEUED);
-        int updated = agentTaskMapper.update(null, new UpdateWrapper<AgentTaskEntity>()
+    private boolean retryIfExpired(Long taskId, Long userId, LocalDateTime now, String workerId) {
+        taskStatusMachine.checkTransit(TaskStatus.RUNNING, TaskStatus.RETRYING);
+        int retryingUpdated = agentTaskMapper.update(null, new UpdateWrapper<AgentTaskEntity>()
                 .eq("id", taskId)
                 .eq("status", TaskStatus.RUNNING.name())
                 .lt("lease_until", now)
-                .set("status", TaskStatus.QUEUED.name())
+                .set("status", TaskStatus.RETRYING.name())
                 .set("error_message", "worker lease expired, requeued")
+                .set("last_error", "worker lease expired, requeued")
                 .set("worker_id", null)
                 .set("lease_until", null)
                 .set("heartbeat_at", null)
                 .setSql("version = version + 1"));
-        if (updated == 1) {
+        if (retryingUpdated != 1) {
+            return false;
+        }
+
+        recordTaskEventSafely(taskId, userId, TaskEvent.RETRY,
+                TaskStatus.RUNNING, TaskStatus.RETRYING, workerId,
+                "Worker lease expired, task retrying");
+        taskStatusMachine.checkTransit(TaskStatus.RETRYING, TaskStatus.QUEUED);
+        int queuedUpdated = agentTaskMapper.update(null, new UpdateWrapper<AgentTaskEntity>()
+                .eq("id", taskId)
+                .eq("status", TaskStatus.RETRYING.name())
+                .set("status", TaskStatus.QUEUED.name())
+                .setSql("version = version + 1"));
+        if (queuedUpdated == 1) {
             appendTaskLogSafely(
                     taskId,
                     TaskLogLevel.WARN.name(),
@@ -449,11 +481,17 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
                     "Worker lease expired, task requeued",
                     workerId
             );
+            recordTaskEventSafely(taskId, userId, TaskEvent.REQUEUE,
+                    TaskStatus.RETRYING, TaskStatus.QUEUED, workerId,
+                    "Worker lease expired, task requeued");
         }
-        return updated == 1;
+        return queuedUpdated == 1;
     }
 
-    private int normalizeMaxAttemptCount() {
+    private int normalizeMaxAttemptCount(AgentTaskEntity task) {
+        if (task != null && task.getMaxAttempts() != null && task.getMaxAttempts() > 0) {
+            return task.getMaxAttempts();
+        }
         return Math.max(1, workerProperties.getMaxAttemptCount());
     }
 
@@ -464,8 +502,18 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
                 : normalized.substring(0, MAX_TASK_ERROR_LENGTH);
     }
 
-    private String normalizeExecutionMode(String mode) {
-        return StringUtils.hasText(mode) ? mode.trim().toLowerCase(Locale.ROOT) : "local-process";
+    private void appendRunnerOutputSafely(Long taskId, String workerId, AgentRunResult result) {
+        if (result == null) {
+            return;
+        }
+        if (StringUtils.hasText(result.getStdout())) {
+            appendTaskLogSafely(taskId, TaskLogLevel.INFO.name(), TaskLogEventType.AGENT_STDOUT.name(),
+                    normalizeTaskError(result.getStdout(), ""), workerId);
+        }
+        if (StringUtils.hasText(result.getStderr())) {
+            appendTaskLogSafely(taskId, TaskLogLevel.WARN.name(), TaskLogEventType.AGENT_STDERR.name(),
+                    normalizeTaskError(result.getStderr(), ""), workerId);
+        }
     }
 
     private void appendTaskLogSafely(Long taskId, String level, String eventType, String message, String workerId) {
@@ -473,6 +521,20 @@ public class TaskWorkerServiceImpl implements TaskWorkerService {
             taskLogService.appendLog(taskId, level, eventType, message, workerId);
         } catch (Exception ex) {
             log.warn("Append worker task log failed, taskId={}, eventType={}", taskId, eventType, ex);
+        }
+    }
+
+    private void recordTaskEventSafely(Long taskId,
+                                       Long userId,
+                                       TaskEvent event,
+                                       TaskStatus fromStatus,
+                                       TaskStatus toStatus,
+                                       String workerId,
+                                       String reason) {
+        try {
+            taskEventLogService.record(taskId, userId, event, fromStatus, toStatus, workerId, reason);
+        } catch (Exception ex) {
+            log.warn("Record worker task event failed, taskId={}, event={}", taskId, event, ex);
         }
     }
 

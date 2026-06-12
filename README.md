@@ -270,3 +270,31 @@ Reference:
 - `123456` in scripts/docs is only for local demo test account examples.
 - In real environments you must change `MYSQL_PASSWORD` and `JWT_SECRET`.
 - `S:/coding_agent` is a Windows local example path and can be overridden by env vars.
+
+## 20. Agent Task Scheduler Core
+
+This milestone upgrades the platform from a basic task submission system to an Agent task platform with reliable scheduling, Worker crash recovery, and multi-Agent integration.
+
+### State Machine
+
+Core states: `CREATED`, `DISPATCHING`, `QUEUED`, `RUNNING`, `SUCCEEDED`, `FAILED`, `RETRYING`, `TIMEOUT`, `CANCELING`, `CANCELED`, `DEAD`.
+
+Compatibility states are intentionally retained: `WAITING_DISPATCH`, `SUCCESS`, `CANCELLED`, `AGENT_FIXING`, and `RETESTING`. New code prefers `SUCCEEDED`, `CANCELED`, `RETRYING`, and `DEAD`, while reports and metrics remain compatible with old values.
+
+All core transitions are validated by `TaskStatusMachine`. Status changes write `task_event_log`; execution logs continue to use `task_log` and remain SSE-compatible.
+
+### Worker Lease / Heartbeat / Recovery
+
+Worker claim uses conditional update with `id + status=QUEUED + attempt_count < maxAttempts`, then writes `worker_id`, `lease_until`, `heartbeat_at`, `started_at`, and increments `attempt_count`.
+
+Heartbeat renews only tasks owned by the current Worker with `status=RUNNING + worker_id + lease_until > now`. Completion, failure, timeout, and recovery also use conditional updates to avoid races.
+
+Expired `RUNNING` tasks are recovered as `RUNNING -> RETRYING -> QUEUED` when attempts remain, or `RUNNING -> DEAD` after max attempts.
+
+### AgentRunner
+
+Worker execution now goes through `AgentRunnerFactory`. `MockAgentRunner` supports tests, `LocalProcessAgentRunner` adapts the existing `AgentExecutor`, and `HttpAgentRunner` is a safe skeleton for a future remote Agent protocol.
+
+Before running this version against an existing database, manually apply `docs/sql/phase14_agent_scheduler_core.sql`; the project does not auto-run this migration.
+
+Detailed design: `docs/scheduler_design.md`. Migration SQL: `docs/sql/phase14_agent_scheduler_core.sql`. Resume material: `docs/resume_bullets.md`.

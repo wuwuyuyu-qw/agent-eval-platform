@@ -13,6 +13,14 @@ public class AgentExecutionResult {
 
     private String errorMessage;
 
+    private String stdout;
+
+    private String stderr;
+
+    private String reportPath;
+
+    private String failureType;
+
     private long durationMs;
 
     public static AgentExecutionResult success(int exitCode, long durationMs) {

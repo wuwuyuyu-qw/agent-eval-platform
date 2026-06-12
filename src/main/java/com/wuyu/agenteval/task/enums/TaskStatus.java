@@ -7,15 +7,21 @@ import java.util.Locale;
 
 public enum TaskStatus {
     CREATED,
+    DISPATCHING,
     WAITING_DISPATCH,
     QUEUED,
     RUNNING,
     AGENT_FIXING,
     RETESTING,
+    SUCCEEDED,
     SUCCESS,
     FAILED,
+    RETRYING,
     TIMEOUT,
-    CANCELLED;
+    CANCELING,
+    CANCELED,
+    CANCELLED,
+    DEAD;
 
     public static TaskStatus fromValue(String value) {
         if (value == null || value.trim().isEmpty()) {
@@ -26,5 +32,24 @@ public enum TaskStatus {
         } catch (IllegalArgumentException ex) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "invalid task status: " + value);
         }
+    }
+
+    public boolean isFinished() {
+        return this == SUCCEEDED
+                || this == SUCCESS
+                || this == FAILED
+                || this == TIMEOUT
+                || this == CANCELED
+                || this == CANCELLED
+                || this == DEAD;
+    }
+
+    public TaskStatus canonical() {
+        return switch (this) {
+            case WAITING_DISPATCH -> DISPATCHING;
+            case SUCCESS -> SUCCEEDED;
+            case CANCELLED -> CANCELED;
+            default -> this;
+        };
     }
 }
