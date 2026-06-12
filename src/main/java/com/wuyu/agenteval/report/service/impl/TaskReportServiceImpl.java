@@ -181,18 +181,16 @@ public class TaskReportServiceImpl implements TaskReportService {
     }
 
     private boolean isFinishedStatus(TaskStatus taskStatus) {
-        return taskStatus == TaskStatus.SUCCESS
-                || taskStatus == TaskStatus.FAILED
-                || taskStatus == TaskStatus.TIMEOUT
-                || taskStatus == TaskStatus.CANCELLED;
+        return taskStatus != null && taskStatus.isFinished();
     }
 
     private String buildSummary(TaskStatus taskStatus, String taskErrorMessage, String lastErrorMessage) {
         return switch (taskStatus) {
-            case SUCCESS -> "Task finished successfully.";
+            case SUCCESS, SUCCEEDED -> "Task finished successfully.";
             case FAILED -> "Task failed: " + normalizeErrorSummary(taskErrorMessage, lastErrorMessage);
             case TIMEOUT -> "Task timed out: " + normalizeErrorSummary(taskErrorMessage, lastErrorMessage);
-            case CANCELLED -> "Task was cancelled.";
+            case CANCELLED, CANCELED -> "Task was cancelled.";
+            case DEAD -> "Task is dead: " + normalizeErrorSummary(taskErrorMessage, lastErrorMessage);
             default -> "Task report is not ready.";
         };
     }

@@ -14,9 +14,11 @@ import com.wuyu.agenteval.outbox.service.OutboxMessageService;
 import com.wuyu.agenteval.report.service.TaskReportService;
 import com.wuyu.agenteval.task.dto.CreateTaskDTO;
 import com.wuyu.agenteval.task.entity.AgentTaskEntity;
+import com.wuyu.agenteval.task.enums.TaskEvent;
 import com.wuyu.agenteval.task.enums.TaskStatus;
 import com.wuyu.agenteval.task.mapper.AgentTaskMapper;
 import com.wuyu.agenteval.task.service.AgentTaskService;
+import com.wuyu.agenteval.task.service.TaskEventLogService;
 import com.wuyu.agenteval.task.service.TaskStatusMachine;
 import com.wuyu.agenteval.task.vo.AgentTaskVO;
 import lombok.RequiredArgsConstructor;
@@ -44,6 +46,7 @@ public class AgentTaskServiceImpl implements AgentTaskService {
     private final TaskLogService taskLogService;
     private final TaskReportService taskReportService;
     private final TaskStatusMachine taskStatusMachine;
+    private final TaskEventLogService taskEventLogService;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -67,6 +70,7 @@ public class AgentTaskServiceImpl implements AgentTaskService {
         entity.setTaskType(taskType);
         entity.setStatus(TaskStatus.WAITING_DISPATCH.name());
         entity.setVersion(0);
+        entity.setAttemptCount(0);
 
         try {
             agentTaskMapper.insert(entity);
@@ -90,6 +94,15 @@ public class AgentTaskServiceImpl implements AgentTaskService {
                 TaskLogEventType.TASK_CREATED.name(),
                 "Task created and waiting for dispatch",
                 null
+        );
+        recordTaskEventSafely(
+                created.getId(),
+                created.getUserId(),
+                TaskEvent.CREATE,
+                null,
+                TaskStatus.WAITING_DISPATCH,
+                null,
+                "Task created and waiting for dispatch"
         );
         return toVO(created);
     }
@@ -137,13 +150,14 @@ public class AgentTaskServiceImpl implements AgentTaskService {
         }
 
         TaskStatus currentStatus = TaskStatus.fromValue(taskEntity.getStatus());
-        taskStatusMachine.checkTransit(currentStatus, TaskStatus.CANCELLED);
+        TaskStatus targetStatus = TaskStatus.CANCELED;
+        taskStatusMachine.checkTransit(currentStatus, targetStatus);
 
         int updated = agentTaskMapper.update(null, new UpdateWrapper<AgentTaskEntity>()
                 .eq("id", taskId)
                 .eq("user_id", userId)
                 .in("status", TaskStatus.WAITING_DISPATCH.name(), TaskStatus.QUEUED.name())
-                .set("status", TaskStatus.CANCELLED.name()));
+                .set("status", targetStatus.name()));
 
         if (updated == 0) {
             AgentTaskEntity latest = findByIdAndUserId(taskId, userId);
@@ -166,6 +180,15 @@ public class AgentTaskServiceImpl implements AgentTaskService {
                 TaskLogEventType.TASK_CANCELLED.name(),
                 "Task cancelled by user",
                 null
+        );
+        recordTaskEventSafely(
+                cancelled.getId(),
+                cancelled.getUserId(),
+                TaskEvent.CANCEL,
+                currentStatus,
+                targetStatus,
+                null,
+                "Task cancelled by user"
         );
         generateTaskReportSafely(cancelled.getId());
         return toVO(cancelled);
@@ -203,8 +226,31 @@ public class AgentTaskServiceImpl implements AgentTaskService {
                     "Task dispatched to queue",
                     null
             );
+            recordTaskEventSafely(
+                    taskEntity.getId(),
+                    taskEntity.getUserId(),
+                    TaskEvent.ENQUEUE,
+                    currentStatus,
+                    TaskStatus.QUEUED,
+                    null,
+                    "Task dispatched to queue"
+            );
         }
         return updated == 1;
+    }
+
+    private void recordTaskEventSafely(Long taskId,
+                                       Long userId,
+                                       TaskEvent event,
+                                       TaskStatus fromStatus,
+                                       TaskStatus toStatus,
+                                       String workerId,
+                                       String reason) {
+        try {
+            taskEventLogService.record(taskId, userId, event, fromStatus, toStatus, workerId, reason);
+        } catch (Exception ex) {
+            log.warn("Record task event failed but main flow continues, taskId={}, event={}", taskId, event, ex);
+        }
     }
 
     private void appendTaskLogSafely(Long taskId, String level, String eventType, String message, String workerId) {

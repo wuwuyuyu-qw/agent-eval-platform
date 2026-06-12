@@ -19,20 +19,40 @@ public class TaskStatusMachine {
     private final Map<TaskStatus, Set<TaskStatus>> transitionMap = new EnumMap<>(TaskStatus.class);
 
     public TaskStatusMachine() {
+        allow(TaskStatus.CREATED, TaskStatus.DISPATCHING);
+        allow(TaskStatus.CREATED, TaskStatus.WAITING_DISPATCH);
+        allow(TaskStatus.DISPATCHING, TaskStatus.QUEUED);
+        allow(TaskStatus.DISPATCHING, TaskStatus.CANCELING);
+        allow(TaskStatus.DISPATCHING, TaskStatus.CANCELED);
         allow(TaskStatus.WAITING_DISPATCH, TaskStatus.CANCELLED);
+        allow(TaskStatus.WAITING_DISPATCH, TaskStatus.CANCELING);
+        allow(TaskStatus.WAITING_DISPATCH, TaskStatus.CANCELED);
         allow(TaskStatus.QUEUED, TaskStatus.CANCELLED);
+        allow(TaskStatus.QUEUED, TaskStatus.CANCELING);
+        allow(TaskStatus.QUEUED, TaskStatus.CANCELED);
         allow(TaskStatus.QUEUED, TaskStatus.TIMEOUT);
+        allow(TaskStatus.QUEUED, TaskStatus.DEAD);
 
-        // Reserved transitions for next phases.
         allow(TaskStatus.WAITING_DISPATCH, TaskStatus.QUEUED);
         allow(TaskStatus.QUEUED, TaskStatus.RUNNING);
-        allow(TaskStatus.RUNNING, TaskStatus.QUEUED);
+        allow(TaskStatus.RUNNING, TaskStatus.RETRYING);
+        allow(TaskStatus.RETRYING, TaskStatus.QUEUED);
         allow(TaskStatus.RUNNING, TaskStatus.AGENT_FIXING);
         allow(TaskStatus.AGENT_FIXING, TaskStatus.RETESTING);
         allow(TaskStatus.RETESTING, TaskStatus.SUCCESS);
+        allow(TaskStatus.RETESTING, TaskStatus.SUCCEEDED);
         allow(TaskStatus.RUNNING, TaskStatus.SUCCESS);
+        allow(TaskStatus.RUNNING, TaskStatus.SUCCEEDED);
         allow(TaskStatus.RUNNING, TaskStatus.FAILED);
         allow(TaskStatus.RUNNING, TaskStatus.TIMEOUT);
+        allow(TaskStatus.RUNNING, TaskStatus.CANCELING);
+        allow(TaskStatus.CANCELING, TaskStatus.CANCELED);
+        allow(TaskStatus.CANCELING, TaskStatus.CANCELLED);
+        allow(TaskStatus.RUNNING, TaskStatus.DEAD);
+        allow(TaskStatus.FAILED, TaskStatus.RETRYING);
+        allow(TaskStatus.TIMEOUT, TaskStatus.RETRYING);
+        allow(TaskStatus.FAILED, TaskStatus.DEAD);
+        allow(TaskStatus.TIMEOUT, TaskStatus.DEAD);
     }
 
     public boolean canTransit(TaskStatus from, TaskStatus to) {

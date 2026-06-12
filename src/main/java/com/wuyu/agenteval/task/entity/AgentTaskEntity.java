@@ -39,6 +39,10 @@ public class AgentTaskEntity {
 
     private Integer attemptCount;
 
+    private Integer maxAttempts;
+
+    private String lastError;
+
     private LocalDateTime createdAt;
 
     private LocalDateTime updatedAt;
